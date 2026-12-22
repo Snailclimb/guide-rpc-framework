@@ -194,7 +194,7 @@ public class HelloServiceImpl implements HelloService {
 使用 `@RpcScan` 注解扫描服务，启动 Netty 服务器：
 
 ```java
-@RpcScan(basePackage = {"github.javaguide"})
+@RpcScan(basePackage = "github.javaguide.serviceimpl")
 public class NettyServerMain {
     public static void main(String[] args) {
         autoRegistry();
@@ -240,7 +240,8 @@ public class HelloController {
 #### 2. 启动服务消费者
 
 ```java
-@RpcScan(basePackage = {"github.javaguide"})
+@ComponentScan
+@RpcScan
 public class NettyClientMain {
     public static void main(String[] args) throws InterruptedException {
         try (AnnotationConfigApplicationContext applicationContext =
@@ -260,9 +261,9 @@ public class NettyClientMain {
 
 ### 核心注解说明
 
-- **`@RpcService`**：标记服务提供者，支持 `group` 和 `version` 属性用于服务分组和版本控制
+- **`@RpcService`**：用 `group` 和 `version` 区分服务。实现多个接口时，用 `interfaceClass = HelloService.class` 明确指定要发布的接口
 - **`@RpcReference`**：标记服务消费者，通过 `group` 和 `version` 属性指定要调用的服务
-- **`@RpcScan`**：指定要扫描的包路径，自动注册和发现 RPC 服务
+- **`@RpcScan`**：导入 RPC 组件，只扫描指定包内的 `@RpcService`。默认扫描启动类所在包，普通组件由应用的 `@ComponentScan` 扫描
 
 ### 配置说明
 

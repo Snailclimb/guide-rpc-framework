@@ -15,6 +15,9 @@ import java.lang.annotation.*;
 @Inherited
 public @interface RpcService {
 
+    /** 多个接口时必须指定要发布的那个接口。 */
+    Class<?> interfaceClass() default void.class;
+
     /**
      * Service version, default value is empty string
      */

@@ -2,68 +2,40 @@ package github.javaguide.spring;
 
 import github.javaguide.annotation.RpcScan;
 import github.javaguide.annotation.RpcService;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.support.BeanDefinitionRegistry;
 import org.springframework.context.ResourceLoaderAware;
+import org.springframework.context.annotation.ClassPathBeanDefinitionScanner;
 import org.springframework.context.annotation.ImportBeanDefinitionRegistrar;
-import org.springframework.core.annotation.AnnotationAttributes;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.core.type.AnnotationMetadata;
-import org.springframework.stereotype.Component;
+import org.springframework.core.type.filter.AnnotationTypeFilter;
+import org.springframework.util.ClassUtils;
+import org.springframework.util.StringUtils;
 
-import java.util.LinkedHashSet;
-import java.util.Set;
-
-/**
- * scan and filter specified annotations
- *
- * @author shuang.kou
- * @createTime 2020年08月10日 22:12:00
- */
-@Slf4j
+/** 普通组件交给应用扫描，这里只注册 RPC 服务。 */
 public class CustomScannerRegistrar implements ImportBeanDefinitionRegistrar, ResourceLoaderAware {
-    private static final String SPRING_BEAN_BASE_PACKAGE = "github.javaguide";
-    private static final String BASE_PACKAGE_ATTRIBUTE_NAME = "basePackage";
     private ResourceLoader resourceLoader;
 
     @Override
     public void setResourceLoader(ResourceLoader resourceLoader) {
         this.resourceLoader = resourceLoader;
-
     }
 
     @Override
-    public void registerBeanDefinitions(AnnotationMetadata annotationMetadata, BeanDefinitionRegistry beanDefinitionRegistry) {
-        //get the attributes and values ​​of RpcScan annotation
-        AnnotationAttributes rpcScanAnnotationAttributes = AnnotationAttributes.fromMap(annotationMetadata.getAnnotationAttributes(RpcScan.class.getName()));
-        String[] rpcScanBasePackages = new String[0];
-        if (rpcScanAnnotationAttributes != null) {
-            // get the value of the basePackage property
-            rpcScanBasePackages = rpcScanAnnotationAttributes.getStringArray(BASE_PACKAGE_ATTRIBUTE_NAME);
+    public void registerBeanDefinitions(AnnotationMetadata metadata, BeanDefinitionRegistry registry) {
+        String[] packages = metadata.getAnnotations().get(RpcScan.class).getStringArray("basePackage");
+        if (packages.length == 0) {
+            packages = new String[]{ClassUtils.getPackageName(metadata.getClassName())};
         }
-        if (rpcScanBasePackages.length == 0) {
-            String importingClassName = annotationMetadata.getClassName();
-            int packageSeparator = importingClassName.lastIndexOf('.');
-            rpcScanBasePackages = new String[]{packageSeparator < 0
-                    ? "" : importingClassName.substring(0, packageSeparator)};
+        for (String basePackage : packages) {
+            if (!StringUtils.hasText(basePackage)) {
+                throw new IllegalArgumentException("@RpcScan requires a non-empty base package");
+            }
         }
-        // Scan the RpcService annotation
-        CustomScanner rpcServiceScanner = new CustomScanner(beanDefinitionRegistry, RpcService.class);
-        // Scan the Component annotation
-        CustomScanner springBeanScanner = new CustomScanner(beanDefinitionRegistry, Component.class);
-        if (resourceLoader != null) {
-            rpcServiceScanner.setResourceLoader(resourceLoader);
-            springBeanScanner.setResourceLoader(resourceLoader);
-        }
-        Set<String> componentPackages = new LinkedHashSet<>();
-        componentPackages.add(SPRING_BEAN_BASE_PACKAGE);
-        java.util.Collections.addAll(componentPackages, rpcScanBasePackages);
-        int springBeanAmount = springBeanScanner.scan(
-                componentPackages.toArray(new String[0]));
-        log.info("springBeanScanner扫描的数量 [{}]", springBeanAmount);
-        int rpcServiceCount = rpcServiceScanner.scan(rpcScanBasePackages);
-        log.info("rpcServiceScanner扫描的数量 [{}]", rpcServiceCount);
 
+        ClassPathBeanDefinitionScanner scanner = new ClassPathBeanDefinitionScanner(registry, false);
+        scanner.setResourceLoader(resourceLoader);
+        scanner.addIncludeFilter(new AnnotationTypeFilter(RpcService.class));
+        scanner.scan(packages);
     }
-
 }

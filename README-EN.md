@@ -187,7 +187,8 @@ public interface HelloService {
 2. **Start Service Consumer**
 
    ```java
-   @RpcScan(basePackage = {"github.javaguide"})
+   @ComponentScan
+   @RpcScan
    public class NettyClientMain {
        public static void main(String[] args) throws InterruptedException {
            try (AnnotationConfigApplicationContext applicationContext =

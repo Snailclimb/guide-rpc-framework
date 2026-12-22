@@ -1,7 +1,6 @@
 package github.javaguide.remoting.transport.netty.server;
 
 import github.javaguide.enums.RpcStatusCode;
-import github.javaguide.factory.SingletonFactory;
 import github.javaguide.remoting.constants.RpcConstants;
 import github.javaguide.remoting.dto.RpcMessage;
 import github.javaguide.remoting.dto.RpcRequest;
@@ -53,7 +52,11 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     NettyRpcServerHandler(EventExecutorGroup serviceExecutorGroup) {
-        this.rpcRequestHandler = SingletonFactory.getInstance(RpcRequestHandler.class);
+        this(serviceExecutorGroup, new RpcRequestHandler());
+    }
+
+    NettyRpcServerHandler(EventExecutorGroup serviceExecutorGroup, RpcRequestHandler rpcRequestHandler) {
+        this.rpcRequestHandler = rpcRequestHandler;
         this.serviceExecutorGroup = Objects.requireNonNull(
                 serviceExecutorGroup, "Service executor group cannot be null");
     }

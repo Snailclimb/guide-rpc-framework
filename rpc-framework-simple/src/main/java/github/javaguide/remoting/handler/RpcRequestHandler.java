@@ -24,7 +24,11 @@ public class RpcRequestHandler {
     private final ServiceProvider serviceProvider;
 
     public RpcRequestHandler() {
-        serviceProvider = SingletonFactory.getInstance(ZkServiceProviderImpl.class);
+        this(SingletonFactory.getInstance(ZkServiceProviderImpl.class));
+    }
+
+    public RpcRequestHandler(ServiceProvider serviceProvider) {
+        this.serviceProvider = serviceProvider;
     }
 
     /**

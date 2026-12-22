@@ -6,6 +6,7 @@ import github.javaguide.config.RpcServerAddressUtil;
 import github.javaguide.factory.SingletonFactory;
 import github.javaguide.provider.ServiceProvider;
 import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.remoting.handler.RpcRequestHandler;
 import github.javaguide.remoting.transport.netty.codec.RpcMessageCodec;
 import github.javaguide.remoting.transport.netty.codec.RpcMessageFrameDecoder;
 import github.javaguide.utils.RuntimeUtil;
@@ -20,7 +21,6 @@ import io.netty.handler.logging.LoggingHandler;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.stereotype.Component;
 
 import java.net.InetSocketAddress;
 import java.util.concurrent.TimeUnit;
@@ -33,12 +33,19 @@ import java.util.concurrent.TimeUnit;
  * @createTime 2020年05月25日 16:42:00
  */
 @Slf4j
-@Component
 public class NettyRpcServer {
 
     public static final int PORT = 9998;
 
-    private final ServiceProvider serviceProvider = SingletonFactory.getInstance(ZkServiceProviderImpl.class);
+    private final ServiceProvider serviceProvider;
+
+    public NettyRpcServer() {
+        this(SingletonFactory.getInstance(ZkServiceProviderImpl.class));
+    }
+
+    public NettyRpcServer(ServiceProvider serviceProvider) {
+        this.serviceProvider = serviceProvider;
+    }
 
     public void registerService(RpcServiceConfig rpcServiceConfig) {
         serviceProvider.addService(rpcServiceConfig);
@@ -61,7 +68,7 @@ public class NettyRpcServer {
             // channel间可以共享的handler
             RpcMessageCodec rpcMessageCodec = new RpcMessageCodec();
             NettyRpcServerHandler nettyRpcServerHandler =
-                    new NettyRpcServerHandler(serviceHandlerGroup);
+                    new NettyRpcServerHandler(serviceHandlerGroup, new RpcRequestHandler(serviceProvider));
             b.group(bossGroup, workerGroup)
                     .channel(NioServerSocketChannel.class)
                     // TCP默认开启了 Nagle 算法，该算法的作用是尽可能的发送大数据快，减少网络传输。TCP_NODELAY 参数的作用就是控制是否启用 Nagle 算法。

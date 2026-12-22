@@ -1,6 +1,7 @@
 package github.javaguide.annotation;
 
 import github.javaguide.spring.CustomScannerRegistrar;
+import github.javaguide.spring.RpcConfiguration;
 import org.springframework.context.annotation.Import;
 
 import java.lang.annotation.*;
@@ -13,10 +14,10 @@ import java.lang.annotation.*;
  */
 @Target({ElementType.TYPE, ElementType.METHOD})
 @Retention(RetentionPolicy.RUNTIME)
-@Import(CustomScannerRegistrar.class)
+@Import({RpcConfiguration.class, CustomScannerRegistrar.class})
 @Documented
 public @interface RpcScan {
 
-    String[] basePackage();
+    String[] basePackage() default {};
 
 }
