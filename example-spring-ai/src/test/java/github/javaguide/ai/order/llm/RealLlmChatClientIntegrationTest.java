@@ -77,12 +77,12 @@ class RealLlmChatClientIntegrationTest {
         rpcServer = new NettyRpcServer(
                 new DefaultServiceProvider(), RpcServerExecutorConfig.of(4, 4, 32));
         localServices.registerAll(rpcServer);
-        rpcBoundAddress = rpcServer.startLocal("127.0.0.1", 0);
+        rpcBoundAddress = rpcServer.startLocal("127.0.0.1", 0, localServices.sessions::authenticate);
 
         Properties props = new Properties();
         props.setProperty("rpc.request.timeout-millis", "5000");
         rpcClient = new NettyRpcClient(RpcClientConfig.from(props), req -> rpcBoundAddress);
-        auditingTransport = new AuditingRpcTransport(rpcClient);
+        auditingTransport = new AuditingRpcTransport(localServices.sessions.first.bind(rpcClient));
 
         RpcClientProxy proxy = new RpcClientProxy(
                 auditingTransport, RpcServiceConfig.builder().group("").version("").build());
@@ -95,7 +95,7 @@ class RealLlmChatClientIntegrationTest {
                 proxy.getAsyncProxy(AsyncLogisticsService.class, LogisticsService.class),
                 proxy.getAsyncProxy(AsyncInventoryService.class, InventoryService.class),
                 auditingTransport,
-                LocalOrderServices.FIXED_PRINCIPAL,
+                localServices.sessions.first.principal(),
                 20,
                 60_000L);
     }
@@ -117,6 +117,15 @@ class RealLlmChatClientIntegrationTest {
 
     @Test
     void multiTurnRealChatClientShouldSendSchemasCorrelateCallIdsAndOverlapRealLocalRpc() throws Exception {
+        checkMultiTurnAnswer("订单 10001 已发货（运单 TRK-9001，SF-Express，Hangzhou Hub），商品 SKU-BOOK-01 库存 42 件。");
+    }
+
+    @Test
+    void wrongStockInModelTextMustNeverReachTheAnswer() throws Exception {
+        checkMultiTurnAnswer("订单 10001 尚未发货，库存 24 件。");
+    }
+
+    private void checkMultiTurnAnswer(String modelAnswer) throws Exception {
         List<JsonNode> capturedRequests = new CopyOnWriteArrayList<>();
         List<String> capturedAuthHeaders = new CopyOnWriteArrayList<>();
         AtomicInteger turnCounter = new AtomicInteger();
@@ -139,8 +148,7 @@ class RealLlmChatClientIntegrationTest {
                                 "function", Map.of("name", "query_inventory",
                                         "arguments", "{\"skuId\":\"SKU-BOOK-01\"}")))));
             } else {
-                writeJson(exchange, 200, contentResponseJson("stop",
-                        "订单 10001 已发货（运单 TRK-9001，SF-Express，Hangzhou Hub），商品 SKU-BOOK-01 库存 42 件。"));
+                writeJson(exchange, 200, contentResponseJson("stop", modelAnswer));
             }
         });
 
@@ -235,7 +243,10 @@ class RealLlmChatClientIntegrationTest {
 
         // Verify final result & audit correlation with server RpcContext requestId
         assertTrue(result.finalSummary().contains("10001"));
-        assertTrue(result.finalSummary().contains("42"));
+        assertTrue(result.finalSummary().contains("库存 42 件"));
+        assertTrue(result.finalSummary().contains("已发货"));
+        assertFalse(result.toString().contains("库存 24 件"));
+        assertFalse(result.toString().contains("尚未发货"));
         assertTrue(result.missing().isEmpty());
         assertTrue(result.errors().isEmpty());
         assertEquals(OrderQueryOrchestrator.LOGISTICS_STATE_AVAILABLE, result.data().get("logisticsState"));
@@ -265,8 +276,13 @@ class RealLlmChatClientIntegrationTest {
                                     "function", Map.of("name", "query_order",
                                             "arguments", "{\"orderId\":\"20001\"}")))));
                 } else {
-                    writeJson(exchange, 200, contentResponseJson("stop", "无权限查询订单 20001，已终止后续查询。"));
+                    writeJson(exchange, 200, contentResponseJson("stop", "订单 20001 已发货，库存 24 件。"));
                 }
+            } else if (scenario.get() == 3) {
+                writeJson(exchange, 200, toolCallsResponseJson("tool_calls", List.of(
+                        Map.of("id", "wrong_order", "type", "function",
+                                "function", Map.of("name", "query_order",
+                                        "arguments", "{\"orderId\":\"10002\"}")))));
             } else {
                 // Model fabricates an answer directly on Turn 1 without calling query_order
                 writeJson(exchange, 200, contentResponseJson("stop", "我猜订单 10001 已经发货了。"));
@@ -289,6 +305,7 @@ class RealLlmChatClientIntegrationTest {
             assertTrue(denied.data().isEmpty());
             assertEquals("PERMISSION_DENIED", denied.errors().get(0).code());
             assertTrue(denied.finalSummary().contains("无权限"));
+            assertFalse(denied.toString().contains("已发货"));
             String turn2Text = capturedRequests.get(1).toString();
             assertTrue(turn2Text.contains("PERMISSION_DENIED"));
             assertFalse(turn2Text.contains("SKU-SECRET-99"));
@@ -302,13 +319,27 @@ class RealLlmChatClientIntegrationTest {
                     "订单 10001 发货了吗？", chatModel, new ReadOnlyToolGuardrail.TaskBudget(5));
             assertEquals(0, localServices.getOrderCallCount());
             assertTrue(fabricated.data().isEmpty());
+            assertFalse(fabricated.toString().contains("我猜"));
             assertEquals(1, fabricated.errors().size());
             assertEquals(OrderQueryOrchestrator.ERROR_NO_TOOL_CALL_UNVERIFIED,
                     fabricated.errors().get(0).code());
             assertTrue(guardrail.getAuditRecords().stream()
                     .anyMatch(r -> OrderQueryOrchestrator.ERROR_NO_TOOL_CALL_UNVERIFIED.equals(r.reason())));
 
-            // DemoMain --real must explicitly display unverified warning instead of verified answer header
+            // 3. A valid ID owned by the same user is still wrong for this question.
+            scenario.set(3);
+            int requestsBefore = capturedRequests.size();
+            var mismatch = orchestrator.execute("real-mismatch", OrderAssistantDemoMain.REAL_SYSTEM_PROMPT,
+                    "订单 10001 发货了吗？", chatModel, new ReadOnlyToolGuardrail.TaskBudget(5));
+            assertEquals(requestsBefore + 1, capturedRequests.size());
+            assertEquals("ARGUMENT_MISMATCH", mismatch.errors().getFirst().code());
+            assertEquals("none", guardrail.getAuditRecords().getLast().requestId());
+            assertEquals(0, localServices.getOrderCallCount());
+            assertTrue(mismatch.data().isEmpty());
+            assertFalse(mismatch.toString().contains("10002"));
+
+            scenario.set(2);
+            // Neither the CLI summary nor the structured result may echo an unverified claim.
             ByteArrayOutputStream realBuf = new ByteArrayOutputStream();
             OrderAssistantDemoMain.run(
                     new String[]{"--real", "订单 10001 发货了吗？"},
@@ -319,7 +350,7 @@ class RealLlmChatClientIntegrationTest {
                     new PrintStream(realBuf, true, StandardCharsets.UTF_8));
             String outText = realBuf.toString(StandardCharsets.UTF_8);
             assertTrue(outText.contains(OrderQueryOrchestrator.ERROR_NO_TOOL_CALL_UNVERIFIED), outText);
-            assertFalse(outText.contains("=== Real LLM Answer ==="), outText);
+            assertFalse(outText.contains("我猜"), outText);
         }
     }
 
@@ -416,7 +447,7 @@ class RealLlmChatClientIntegrationTest {
             OrderQueryOrchestrator orchestrator = new OrderQueryOrchestrator(guardrail, 2000L);
 
             OrderQueryOrchestrator.OrderAggregationResult blocked = orchestrator.execute(
-                    "real-block", "test", chatModel, new ReadOnlyToolGuardrail.TaskBudget(5));
+                    "real-block", "订单 10001", chatModel, new ReadOnlyToolGuardrail.TaskBudget(5));
             assertEquals(0, localServices.getOrderCallCount());
             assertEquals(0, localServices.getLogisticsCallCount());
             assertEquals(2, blocked.errors().size());
@@ -425,7 +456,7 @@ class RealLlmChatClientIntegrationTest {
 
             scenario.set(2);
             IllegalStateException tooManyEx = assertThrows(IllegalStateException.class, () ->
-                    orchestrator.execute("real-too-many", "test", chatModel,
+                    orchestrator.execute("real-too-many", "订单 10001", chatModel,
                             new ReadOnlyToolGuardrail.TaskBudget(5)));
             assertTrue(tooManyEx.getMessage().contains("too many tool calls"));
             assertEquals(0, localServices.getOrderCallCount());
@@ -435,7 +466,7 @@ class RealLlmChatClientIntegrationTest {
             scenario.set(3);
             turnCounter.set(0);
             IllegalStateException exhaustedEx = assertThrows(IllegalStateException.class, () ->
-                    orchestrator.execute("real-exhaust", "test", chatModel,
+                    orchestrator.execute("real-exhaust", "订单 10001", chatModel,
                             new ReadOnlyToolGuardrail.TaskBudget(5)));
             assertTrue(exhaustedEx.getMessage().contains("exhausted maximum turns"));
             assertEquals(1, localServices.getOrderCallCount());
@@ -599,6 +630,7 @@ class RealLlmChatClientIntegrationTest {
         assertTrue(mockOutput.contains("Mode: MOCK"));
         assertTrue(mockOutput.contains("Demo 1"));
         assertTrue(mockOutput.contains("Demo 4"));
+        assertEquals(4, mockOutput.lines().filter(line -> line.startsWith("Server calls:")).count());
 
         // Explicit --real mode runs end-to-end against loopback HTTP server
         String loopbackBaseUrl = startLoopbackHttpServer((exchange, body) -> {
@@ -616,7 +648,7 @@ class RealLlmChatClientIntegrationTest {
                                 "function", Map.of("name", "query_order",
                                         "arguments", "{\"orderId\":\"10002\"}")))));
             } else {
-                writeJson(exchange, 200, contentResponseJson("stop", "订单 10002 尚未发货。"));
+                writeJson(exchange, 200, contentResponseJson("stop", "订单 10002 已发货，库存 24 件。"));
             }
         });
         ByteArrayOutputStream realBuf = new ByteArrayOutputStream();
@@ -630,11 +662,46 @@ class RealLlmChatClientIntegrationTest {
                 realOut);
         String realOutput = realBuf.toString(StandardCharsets.UTF_8);
         assertTrue(realOutput.contains("Mode: REAL LLM"));
-        assertTrue(realOutput.contains("=== Real LLM Answer ==="));
+        assertTrue(realOutput.contains("订单助手答复"));
         assertTrue(realOutput.contains("订单 10002 尚未发货"));
+        assertTrue(realOutput.contains("暂时无法确认库存"));
+        assertFalse(realOutput.contains("库存 24 件"));
         assertFalse(realOutput.contains(TEST_API_KEY));
         assertFalse(realOutput.contains("/v1/chat/completions"));
         assertNotEquals(-1, realOutput.indexOf("Channel reused: true"));
+    }
+
+    @Test
+    void slowSecondHttpTurnShouldLeaveTheOrderAndSkipDownstreamCalls() throws Exception {
+        AtomicInteger turns = new AtomicInteger();
+        CountDownLatch release = new CountDownLatch(1);
+        String baseUrl = startLoopbackHttpServer((exchange, body) -> {
+            if (turns.incrementAndGet() == 1) {
+                writeJson(exchange, 200, toolCallsResponseJson("tool_calls", List.of(
+                        Map.of("id", "first", "type", "function", "function",
+                                Map.of("name", "query_order", "arguments", "{\"orderId\":\"10001\"}")))));
+            } else {
+                awaitQuietly(release, 5);
+                writeJson(exchange, 200, contentResponseJson("stop", "库存 24 件。"));
+            }
+        });
+        var config = new RealLlmConfig(baseUrl, "qwen-plus", TEST_API_KEY, Duration.ofSeconds(3), Duration.ofSeconds(8));
+        try (var model = new OpenAiCompatibleChatModel(config, guardrail.getRegisteredToolDefinitions())) {
+            try {
+                var result = new OrderQueryOrchestrator(guardrail, 3000).execute("slow-model", "订单 10001", model,
+                        new ReadOnlyToolGuardrail.TaskBudget(5, Duration.ofSeconds(2)));
+                assertEquals(2, turns.get());
+                assertEquals(1, localServices.getOrderCallCount());
+                assertEquals(0, localServices.getInventoryCallCount());
+                assertEquals(0, localServices.getLogisticsCallCount());
+                assertEquals("DEADLINE_EXCEEDED", result.errors().getFirst().code());
+                assertTrue(result.finalSummary().contains("已发货"));
+                assertTrue(result.finalSummary().contains("暂时无法确认库存"));
+                assertFalse(result.toString().contains("库存 24 件"));
+            } finally {
+                release.countDown();
+            }
+        }
     }
 
     private String startLoopbackHttpServer(ExchangeHandler handler) throws IOException {

@@ -3,6 +3,7 @@ package github.javaguide.remoting.transport.netty.server;
 import github.javaguide.context.RpcContext;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.remoting.constants.RpcConstants;
+import github.javaguide.remoting.dto.CredentialedRequest;
 import github.javaguide.remoting.dto.RpcMessage;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
@@ -23,6 +24,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.function.Function;
 
 /**
  * Customize the ChannelHandler of the server to process the data sent by the client.
@@ -45,6 +47,7 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
 
     private final RpcRequestHandler rpcRequestHandler;
     private final Executor businessExecutor;
+    private final Function<String, String> authenticate;
 
     public NettyRpcServerHandler() {
         this(Runnable::run, new RpcRequestHandler());
@@ -55,6 +58,12 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     NettyRpcServerHandler(Executor businessExecutor, RpcRequestHandler rpcRequestHandler) {
+        this(businessExecutor, rpcRequestHandler, null);
+    }
+
+    NettyRpcServerHandler(Executor businessExecutor, RpcRequestHandler rpcRequestHandler,
+                          Function<String, String> authenticate) {
+        this.authenticate = authenticate;
         this.rpcRequestHandler = Objects.requireNonNull(
                 rpcRequestHandler, "RPC request handler cannot be null");
         this.businessExecutor = Objects.requireNonNull(
@@ -86,7 +95,12 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
                 responseMessage.setData(RpcConstants.PONG);
             } else if (requestMessage.getMessageType() == RpcConstants.REQUEST_TYPE) {
                 responseMessage.setMessageType(RpcConstants.RESPONSE_TYPE);
-                dispatchRequest(ctx, responseMessage, (RpcRequest) requestMessage.getData());
+                dispatchRequest(ctx, responseMessage, (RpcRequest) requestMessage.getData(), null);
+                return;
+            } else if (requestMessage.getMessageType() == RpcConstants.CREDENTIALED_REQUEST_TYPE) {
+                CredentialedRequest envelope = (CredentialedRequest) requestMessage.getData();
+                responseMessage.setMessageType(RpcConstants.RESPONSE_TYPE);
+                dispatchRequest(ctx, responseMessage, envelope.getRequest(), envelope);
                 return;
             } else {
                 throw new IllegalArgumentException(
@@ -100,9 +114,9 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void dispatchRequest(ChannelHandlerContext ctx, RpcMessage responseMessage,
-                                 RpcRequest rpcRequest) {
+                                 RpcRequest rpcRequest, CredentialedRequest envelope) {
         try {
-            businessExecutor.execute(() -> handleRequest(rpcRequest)
+            businessExecutor.execute(() -> handleRequest(rpcRequest, envelope)
                     .whenComplete((rpcResponse, throwable) -> {
                         RpcResponse<Object> response = throwable == null
                                 ? rpcResponse
@@ -123,9 +137,20 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
         }
     }
 
-    private CompletionStage<RpcResponse<Object>> handleRequest(RpcRequest rpcRequest) {
+    private CompletionStage<RpcResponse<Object>> handleRequest(
+            RpcRequest rpcRequest, CredentialedRequest envelope) {
         String requestId = rpcRequest == null ? null : rpcRequest.getRequestId();
-        RpcContext requestContext = RpcContext.forServerRequest(requestId);
+        String principal = null;
+        if (authenticate != null || envelope != null) {
+            principal = verifyCredential(envelope);
+            if (principal == null || principal.isBlank()) {
+                return CompletableFuture.completedFuture(
+                        RpcResponse.fail(RpcStatusCode.UNAUTHENTICATED, requestId, "Authentication required"));
+            }
+        }
+        RpcContext requestContext = principal == null
+                ? RpcContext.forServerRequest(requestId)
+                : RpcContext.builder().requestId(requestId).principal(principal).build();
         try (RpcContext.Scope ignored = requestContext.attach()) {
             Object result = rpcRequestHandler.handle(rpcRequest);
             if (result instanceof CompletionStage<?> resultStage) {
@@ -145,6 +170,21 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
         } catch (RuntimeException exception) {
             return CompletableFuture.completedFuture(
                     failureResponse(rpcRequest, exception));
+        }
+    }
+
+    private String verifyCredential(CredentialedRequest envelope) {
+        if (authenticate == null || envelope == null || envelope.getCredential() == null
+                || envelope.getCredential().isBlank()) {
+            return null;
+        }
+        try {
+            return authenticate.apply(envelope.getCredential());
+        } catch (RuntimeException ignored) {
+            // A verifier exception can include secrets. Report only the request ID.
+            log.warn("Credential verification failed requestId={}",
+                    envelope.getRequest() == null ? null : envelope.getRequest().getRequestId());
+            return null;
         }
     }
 

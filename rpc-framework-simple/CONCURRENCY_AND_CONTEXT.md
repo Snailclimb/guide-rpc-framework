@@ -67,8 +67,9 @@ service-enter:A@netty-rpc-business-0
   - `requestId`：客户端由 `RpcClientProxy` 每次调用独立生成；服务端由 `NettyRpcServerHandler` / `SocketRpcRequestHandlerRunnable` 从 `RpcRequest.getRequestId()` 绑定（`forServerRequest` 始终全新创建，不继承复用线程残留值）。
   - `traceId` / `spanId`、`budget`（`CallBudget`）、`principal`：仅在本地进程内流转；嵌套客户端调用通过 `forClientCall` 继承本地链路、预算与主体并替换新 `requestId`。
 - **协议与安全边界**：
-  - 不修改网络协议字段（`RpcRequest` / `RpcResponse` / `RpcMessage` 保持原样兼容）。
-  - 不引入跨网络凭证，不引入远程取消。
+  - 普通 RPC 请求、响应和心跳的格式保持不变。客户端的 `RpcContext.principal` 不参与序列化，框架也不提供远程取消。
+  - 本机 Netty 客户端可通过 `withLocalCredential` 给代理绑定凭证。仅回环连接可发送类型为 5 的 `CredentialedRequest`，其中包含凭证与原始 `RpcRequest`。使用该类型需要两端都支持它。
+  - `startLocal(host, port, authenticate)` 配置验证函数后，每个业务请求均需认证。凭证无效或验证异常返回 `UNAUTHENTICATED`，通过后由服务端创建带有已验证主体的上下文。身份不保存在 Channel 上，未配置验证函数的服务也会拒绝带凭证的消息。
   - `toString()` 不输出 `principal` 与 `attributes`。
 - **跨线程与作用域约束**：
   - `Scope.close()` 强制校验原线程归属与严格 LIFO 嵌套顺序，避免跨线程或乱序关闭误恢复主体。

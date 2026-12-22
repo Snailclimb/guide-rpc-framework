@@ -6,6 +6,7 @@ import github.javaguide.exception.RpcException;
 import github.javaguide.registry.RegistryExtensions;
 import github.javaguide.registry.ServiceDiscovery;
 import github.javaguide.remoting.constants.RpcConstants;
+import github.javaguide.remoting.dto.CredentialedRequest;
 import github.javaguide.remoting.dto.RpcMessage;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
@@ -128,12 +129,24 @@ public final class NettyRpcClient implements RpcRequestTransport, AutoCloseable 
 
     @Override
     public CompletableFuture<RpcResponse<Object>> sendRpcRequest(RpcRequest rpcRequest) {
+        return sendRpcRequest(rpcRequest, null);
+    }
+
+    /** Binds a credential to a local proxy, never to the shared channel. No TLS on this demo transport. */
+    public RpcRequestTransport withLocalCredential(String credential) {
+        if (credential == null || credential.isBlank()) {
+            throw new IllegalArgumentException("A local credential is required");
+        }
+        return request -> sendRpcRequest(request, credential);
+    }
+
+    private CompletableFuture<RpcResponse<Object>> sendRpcRequest(RpcRequest rpcRequest, String credential) {
         RpcException validationFailure = validateRequest(rpcRequest);
         if (validationFailure != null) {
             return CompletableFuture.failedFuture(validationFailure);
         }
 
-        RequestContext context = new RequestContext(rpcRequest);
+        RequestContext context = new RequestContext(rpcRequest, credential);
         activeRequests.add(context.resultFuture);
         ScheduledFuture<?> timeoutFuture;
         try {
@@ -219,21 +232,26 @@ public final class NettyRpcClient implements RpcRequestTransport, AutoCloseable 
                 unprocessedRequests.remove(rpcRequest.getRequestId());
                 return;
             }
-            writeRequest(channel, rpcRequest, context.resultFuture);
+            writeRequest(channel, rpcRequest, context);
         } catch (RuntimeException exception) {
             context.resultFuture.completeExceptionally(normalizeTransportFailure(
                     rpcRequest, exception));
         }
     }
 
-    private void writeRequest(Channel channel, RpcRequest rpcRequest,
-                              CompletableFuture<RpcResponse<Object>> resultFuture) {
+    private void writeRequest(Channel channel, RpcRequest rpcRequest, RequestContext context) {
+        boolean localAuth = context.credential != null;
+        if (localAuth && (!(channel.remoteAddress() instanceof InetSocketAddress peer)
+                || peer.isUnresolved() || !peer.getAddress().isLoopbackAddress())) {
+            throw new RpcException(RpcStatusCode.PERMISSION_DENIED,
+                    rpcRequest.getRequestId(), "Local credentials require a loopback connection", null);
+        }
         RpcMessage rpcMessage = RpcMessage.builder()
-                .data(rpcRequest)
+                .data(localAuth ? new CredentialedRequest(context.credential, rpcRequest) : rpcRequest)
                 .requestId(REQUEST_ID_GENERATOR.incrementAndGet())
                 .codec(clientConfig.getSerializationCode())
                 .compress(clientConfig.getCompressCode())
-                .messageType(RpcConstants.REQUEST_TYPE)
+                .messageType(localAuth ? RpcConstants.CREDENTIALED_REQUEST_TYPE : RpcConstants.REQUEST_TYPE)
                 .build();
         channel.writeAndFlush(rpcMessage).addListener((ChannelFutureListener) future -> {
             if (future.isSuccess()) {
@@ -241,7 +259,7 @@ public final class NettyRpcClient implements RpcRequestTransport, AutoCloseable 
                         rpcRequest.getRequestId(), rpcMessage.getRequestId());
                 return;
             }
-            resultFuture.completeExceptionally(new RpcException(
+            context.resultFuture.completeExceptionally(new RpcException(
                     RpcStatusCode.UNAVAILABLE, rpcRequest.getRequestId(),
                     "Failed to write RPC request", future.cause()));
             future.channel().close();
@@ -338,8 +356,10 @@ public final class NettyRpcClient implements RpcRequestTransport, AutoCloseable 
         private final AtomicReference<Channel> channelReference = new AtomicReference<>();
         private final AtomicReference<Future<?>> dispatchReference = new AtomicReference<>();
         private final ChannelFutureListener closeListener;
+        private final String credential;
 
-        private RequestContext(RpcRequest rpcRequest) {
+        private RequestContext(RpcRequest rpcRequest, String credential) {
+            this.credential = credential;
             this.closeListener = future -> resultFuture.completeExceptionally(
                     new RpcException(
                             RpcStatusCode.UNAVAILABLE,

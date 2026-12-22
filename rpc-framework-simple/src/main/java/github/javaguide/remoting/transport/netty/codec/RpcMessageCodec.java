@@ -5,6 +5,7 @@ import github.javaguide.enums.CompressTypeEnum;
 import github.javaguide.enums.SerializationTypeEnum;
 import github.javaguide.extension.ExtensionLoader;
 import github.javaguide.remoting.constants.RpcConstants;
+import github.javaguide.remoting.dto.CredentialedRequest;
 import github.javaguide.remoting.dto.RpcMessage;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
@@ -112,9 +113,11 @@ public class RpcMessageCodec extends MessageToMessageCodec<ByteBuf, RpcMessage> 
         log.debug("after decompress request body size: [{}]", bodyBytes.length);
         Serializer serializer = ExtensionLoader.getExtensionLoader(Serializer.class)
                 .getExtension(SerializationTypeEnum.getName(codecType));
-        rpcMessage.setData(messageType == RpcConstants.REQUEST_TYPE
-                ? serializer.deserialize(bodyBytes, RpcRequest.class)
-                : serializer.deserialize(bodyBytes, RpcResponse.class));
+        rpcMessage.setData(switch (messageType) {
+            case RpcConstants.REQUEST_TYPE -> serializer.deserialize(bodyBytes, RpcRequest.class);
+            case RpcConstants.CREDENTIALED_REQUEST_TYPE -> serializer.deserialize(bodyBytes, CredentialedRequest.class);
+            default -> serializer.deserialize(bodyBytes, RpcResponse.class);
+        });
         return rpcMessage;
     }
 
@@ -162,6 +165,7 @@ public class RpcMessageCodec extends MessageToMessageCodec<ByteBuf, RpcMessage> 
 
     private static void validateMessageType(byte messageType) {
         if (messageType != RpcConstants.REQUEST_TYPE
+                && messageType != RpcConstants.CREDENTIALED_REQUEST_TYPE
                 && messageType != RpcConstants.RESPONSE_TYPE
                 && !isHeartbeat(messageType)) {
             throw new IllegalArgumentException("Unknown RPC message type: " + (messageType & 0xFF));

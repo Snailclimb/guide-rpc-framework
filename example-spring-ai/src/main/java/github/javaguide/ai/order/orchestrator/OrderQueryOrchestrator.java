@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Orchestrates single-tool (02), read-only guardrails (07A), and parallel multi-tool queries (06)
@@ -97,6 +98,15 @@ public final class OrderQueryOrchestrator {
         Objects.requireNonNull(chatModel, "chatModel");
         Objects.requireNonNull(budget, "TaskBudget cannot be null");
 
+        OrderQuestion question = OrderQuestion.parse(userPrompt);
+        if (question.error() != null) {
+            String hint = "ORDER_ID_AMBIGUOUS".equals(question.error())
+                    ? "请一次只查询一笔订单，明确要查的订单号。"
+                    : "请提供一个五位数字的订单号，例如“订单 10001”。";
+            guardrail.recordWorkflowRejection(taskId, OrderQueryTools.TOOL_QUERY_ORDER, question.error(), hint);
+            return result(Map.of(), List.of(), List.of(
+                    new ToolError(OrderQueryTools.TOOL_QUERY_ORDER, question.error(), hint)));
+        }
         ChatClient chatClient = buildGuardedChatClient(chatModel);
 
         List<Message> conversation = new ArrayList<>();
@@ -105,16 +115,20 @@ public final class OrderQueryOrchestrator {
         }
         conversation.add(new UserMessage(userPrompt));
 
-        WorkflowState state = new WorkflowState();
+        WorkflowState state = new WorkflowState(question.orderId());
         Map<String, Object> data = new LinkedHashMap<>();
         List<String> missing = new ArrayList<>();
         List<ToolError> errors = new ArrayList<>();
 
         for (int turn = 0; turn < MAX_TURNS; turn++) {
-            ChatResponse response = chatClient.prompt()
-                    .messages(List.copyOf(conversation))
-                    .call()
-                    .chatResponse();
+            List<Message> messages = List.copyOf(conversation);
+            ChatResponse response;
+            try {
+                response = budget.deadline().call(() -> chatClient.prompt()
+                        .messages(messages).call().chatResponse());
+            } catch (TimeoutException e) {
+                return timedOut(data, missing, errors);
+            }
 
             if (response == null || response.getResult() == null
                     || response.getResult().getOutput() == null) {
@@ -124,8 +138,8 @@ public final class OrderQueryOrchestrator {
             conversation.add(assistant);
 
             if (!assistant.hasToolCalls()) {
-                String finalSummary = assistant.getText();
-                if (finalSummary == null || finalSummary.isBlank()) {
+                String modelText = assistant.getText();
+                if (modelText == null || modelText.isBlank()) {
                     throw new IllegalStateException("LLM returned a blank final answer");
                 }
                 if (!state.orderAttempted && errors.isEmpty()) {
@@ -139,12 +153,7 @@ public final class OrderQueryOrchestrator {
                             ERROR_NO_TOOL_CALL_UNVERIFIED,
                             "模型未发起 query_order 查单，回答未经本地 RPC 核验"));
                 }
-                // Snapshot into unmodifiable collections so any late async response cannot mutate output.
-                return new OrderAggregationResult(
-                        Map.copyOf(data),
-                        List.copyOf(missing),
-                        List.copyOf(errors),
-                        finalSummary);
+                return result(data, missing, errors);
             }
 
             List<AssistantMessage.ToolCall> toolCalls = assistant.getToolCalls();
@@ -163,6 +172,13 @@ public final class OrderQueryOrchestrator {
             List<ToolResponseMessage.ToolResponse> toolResponses =
                     dispatchTurn(taskId, budget, state, toolCalls, data, missing, errors);
 
+            if (state.orderMismatch) {
+                return result(data, missing, errors);
+            }
+
+            if (budget.deadline().expired()) {
+                return timedOut(data, missing, errors);
+            }
             conversation.add(ToolResponseMessage.builder()
                     .responses(toolResponses)
                     .build());
@@ -170,6 +186,19 @@ public final class OrderQueryOrchestrator {
 
         throw new IllegalStateException(
                 "Orchestration exhausted maximum turns (" + MAX_TURNS + ") without a final answer");
+    }
+
+    private static OrderAggregationResult timedOut(Map<String, Object> data, List<String> missing,
+                                                   List<ToolError> errors) {
+        errors.add(new ToolError("task", "DEADLINE_EXCEEDED", "整次问答超时，已停止后续查询"));
+        return result(data, missing, errors);
+    }
+
+    private static OrderAggregationResult result(Map<String, Object> data, List<String> missing,
+                                                List<ToolError> errors) {
+        // The terminal message ends the loop. Never expose its untrusted text, even via toString().
+        return new OrderAggregationResult(Map.copyOf(data), List.copyOf(missing),
+                List.copyOf(errors), OrderSummary.render(data, errors));
     }
 
     /**
@@ -203,9 +232,11 @@ public final class OrderQueryOrchestrator {
         }
 
         List<PendingBranch> pending = new ArrayList<>(toolCalls.size());
-        boolean orderCallAcceptedInTurn = false;
 
         for (AssistantMessage.ToolCall call : toolCalls) {
+            if (budget.deadline().expired()) {
+                break; // Still collect completed siblings before returning partial results.
+            }
             String toolName = call.name();
 
             // Non-whitelisted tool names go straight to guardrail for UNAUTHORIZED_TOOL + sanitized audit.
@@ -224,15 +255,22 @@ public final class OrderQueryOrchestrator {
                                     "Downstream query is not allowed before query_order succeeds"))));
                     continue;
                 }
-                if (state.orderAttempted || orderCallAcceptedInTurn) {
+                if (state.orderAttempted) {
                     pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
                             guardrail.recordWorkflowRejection(
                                     taskId, toolName, "DUPLICATE_TOOL_CALL",
                                     "Only one query_order call is allowed per task"))));
                     continue;
                 }
-                orderCallAcceptedInTurn = true;
                 state.orderAttempted = true;
+                var args = guardrail.validateArguments(toolName, call.arguments());
+                if (args.allowed() && !state.expectedOrderId.equals(args.paramValue())) {
+                    state.orderMismatch = true;
+                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
+                            guardrail.recordWorkflowRejection(taskId, toolName, "ARGUMENT_MISMATCH",
+                                    "模型提交的订单号与提问不一致，已停止查询。"))));
+                    break;
+                }
                 ReadOnlyToolGuardrail.ToolOutcome orderOutcome =
                         guardrail.invokeSync(taskId, budget, toolName, call.arguments());
                 pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(orderOutcome)));
@@ -347,7 +385,7 @@ public final class OrderQueryOrchestrator {
                 OrderDto order = objectMapper.readValue(outcome.jsonPayload(), OrderDto.class);
                 state.fetchedOrder = order;
                 data.put("order", order);
-                if (order.getTrackingNo() == null || order.getTrackingNo().isBlank()) {
+                if ("UNSHIPPED".equals(order.getStatus())) {
                     data.put("logisticsState", LOGISTICS_STATE_UNSHIPPED);
                 }
             }
@@ -381,10 +419,16 @@ public final class OrderQueryOrchestrator {
     }
 
     private static final class WorkflowState {
+        final String expectedOrderId;
+        boolean orderMismatch;
         boolean orderAttempted;
         OrderDto fetchedOrder;
         boolean logisticsDispatched;
         boolean inventoryDispatched;
+
+        WorkflowState(String expectedOrderId) {
+            this.expectedOrderId = expectedOrderId;
+        }
     }
 
     public record ToolError(String toolName, String code, String message) {

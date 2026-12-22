@@ -34,6 +34,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * Netty RPC server with a shared bounded business thread pool.
@@ -96,7 +97,7 @@ public class NettyRpcServer implements AutoCloseable {
         String host = RpcServerAddressUtil.getBindHost();
         RunningInstance startedInstance = null;
         try {
-            startedInstance = startInternal(new InetSocketAddress(host, PORT), true);
+            startedInstance = startInternal(new InetSocketAddress(host, PORT), true, null);
             startedInstance.serverChannel.closeFuture().sync();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -113,9 +114,17 @@ public class NettyRpcServer implements AutoCloseable {
      * service registry. Suitable for loopback integration tests and local in-JVM demos.
      */
     public InetSocketAddress startLocal(String host, int port) {
+        return startLocal(host, port, null);
+    }
+
+    /**
+     * If configured, authenticate every business request. The verifier returns a local principal
+     * or null for invalid credentials. This overload is restricted to the loopback transport.
+     */
+    public InetSocketAddress startLocal(String host, int port, Function<String, String> authenticate) {
         InetAddress loopbackAddress = validateLoopbackHost(host);
         try {
-            return startInternal(new InetSocketAddress(loopbackAddress, port), false).boundAddress;
+            return startInternal(new InetSocketAddress(loopbackAddress, port), false, authenticate).boundAddress;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while starting local RPC server", e);
@@ -137,10 +146,11 @@ public class NettyRpcServer implements AutoCloseable {
     RunningInstance startForTest(String host, int port, boolean publishToRegistry)
             throws InterruptedException {
         InetAddress loopbackAddress = validateLoopbackHost(host);
-        return startInternal(new InetSocketAddress(loopbackAddress, port), publishToRegistry);
+        return startInternal(new InetSocketAddress(loopbackAddress, port), publishToRegistry, null);
     }
 
-    private RunningInstance startInternal(InetSocketAddress bindAddress, boolean publishToRegistry)
+    private RunningInstance startInternal(InetSocketAddress bindAddress, boolean publishToRegistry,
+                                          Function<String, String> authenticate)
             throws InterruptedException {
         EventLoopGroup newBossGroup = null;
         EventLoopGroup newWorkerGroup = null;
@@ -161,7 +171,7 @@ public class NettyRpcServer implements AutoCloseable {
                 RpcMessageCodec rpcMessageCodec = new RpcMessageCodec();
                 NettyRpcServerHandler nettyRpcServerHandler =
                         new NettyRpcServerHandler(
-                                newBusinessExecutor, new RpcRequestHandler(serviceProvider));
+                                newBusinessExecutor, new RpcRequestHandler(serviceProvider), authenticate);
                 b.group(newBossGroup, newWorkerGroup)
                         .channel(NioServerSocketChannel.class)
                         .childOption(ChannelOption.TCP_NODELAY, true)

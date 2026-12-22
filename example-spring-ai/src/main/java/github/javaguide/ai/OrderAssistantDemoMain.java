@@ -100,19 +100,10 @@ public final class OrderAssistantDemoMain {
                     "real-qa-1", REAL_SYSTEM_PROMPT, question,
                     chatModel, new ReadOnlyToolGuardrail.TaskBudget(5));
 
-            boolean unverifiedNoQuery = result.errors().stream()
-                    .anyMatch(e -> OrderQueryOrchestrator.ERROR_NO_TOOL_CALL_UNVERIFIED.equals(e.code()));
-            if (unverifiedNoQuery) {
-                out.println("\n=== 未核验提示（NO_TOOL_CALL_UNVERIFIED）：模型未调用 query_order，以下回答未经本地 RPC 核验 ===");
-            } else {
-                out.println("\n=== Real LLM Answer ===");
-            }
+            out.println("\n=== 订单助手答复（依据本机 RPC 查询结果） ===");
             out.println(result.finalSummary());
             out.println("\nStructured Result: " + result);
-            out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
-                    runtime.localServices.getOrderCallCount(),
-                    runtime.localServices.getLogisticsCallCount(),
-                    runtime.localServices.getInventoryCallCount());
+            printServerCalls(runtime, out);
 
             String finalChannelId = runtime.currentChannelId();
             out.println("Channel reused: " + runtime.initialChannelId.equals(finalChannelId)
@@ -121,6 +112,20 @@ public final class OrderAssistantDemoMain {
             out.println("\n=== Redacted Audit Log ===");
             runtime.guardrail.getAuditRecords().forEach(out::println);
         }
+    }
+
+    private static void printServerCalls(LocalDemoRuntime runtime, PrintStream out) {
+        out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
+                runtime.localServices.getOrderCallCount(),
+                runtime.localServices.getLogisticsCallCount(),
+                runtime.localServices.getInventoryCallCount());
+    }
+
+    private static void printDemoResult(LocalDemoRuntime runtime, PrintStream out,
+                                        OrderQueryOrchestrator.OrderAggregationResult result) {
+        out.println("Summary: " + result.finalSummary());
+        out.println("Result: " + result);
+        printServerCalls(runtime, out);
     }
 
     static void runMockDemos(PrintStream out) {
@@ -137,36 +142,21 @@ public final class OrderAssistantDemoMain {
             OrderQueryOrchestrator.OrderAggregationResult normal = orchestrator.execute(
                     "demo-10001", "订单 10001 发货了吗？还有库存吗？",
                     model, new ReadOnlyToolGuardrail.TaskBudget(5));
-            out.println("Summary: " + normal.finalSummary());
-            out.println("Result: " + normal);
-            out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
-                    runtime.localServices.getOrderCallCount(),
-                    runtime.localServices.getLogisticsCallCount(),
-                    runtime.localServices.getInventoryCallCount());
+            printDemoResult(runtime, out, normal);
 
             runtime.localServices.resetCounters();
             out.println("\n=== Demo 2: 未发货订单 10002（跳过物流，保留库存） ===");
             OrderQueryOrchestrator.OrderAggregationResult unshipped = orchestrator.execute(
                     "demo-10002", "订单 10002 发货了吗？还有库存吗？",
                     model, new ReadOnlyToolGuardrail.TaskBudget(5));
-            out.println("Summary: " + unshipped.finalSummary());
-            out.println("Result: " + unshipped);
-            out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
-                    runtime.localServices.getOrderCallCount(),
-                    runtime.localServices.getLogisticsCallCount(),
-                    runtime.localServices.getInventoryCallCount());
+            printDemoResult(runtime, out, unshipped);
 
             runtime.localServices.resetCounters();
             out.println("\n=== Demo 3: 跨用户订单 20001（服务端拒绝越权） ===");
             OrderQueryOrchestrator.OrderAggregationResult crossUser = orchestrator.execute(
                     "demo-20001", "订单 20001 发货了吗？还有库存吗？",
                     model, new ReadOnlyToolGuardrail.TaskBudget(5));
-            out.println("Summary: " + crossUser.finalSummary());
-            out.println("Result: " + crossUser);
-            out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
-                    runtime.localServices.getOrderCallCount(),
-                    runtime.localServices.getLogisticsCallCount(),
-                    runtime.localServices.getInventoryCallCount());
+            printDemoResult(runtime, out, crossUser);
 
             runtime.localServices.resetCounters();
             runtime.localServices.setHooks(() -> {
@@ -180,8 +170,7 @@ public final class OrderAssistantDemoMain {
             OrderQueryOrchestrator.OrderAggregationResult timedOut = orchestrator.execute(
                     "demo-timeout", "订单 10001 发货了吗？还有库存吗？",
                     model, new ReadOnlyToolGuardrail.TaskBudget(5));
-            out.println("Summary: " + timedOut.finalSummary());
-            out.println("Result: " + timedOut);
+            printDemoResult(runtime, out, timedOut);
 
             String finalChannelId = runtime.currentChannelId();
             out.println("\nChannel reused across all demos: "
@@ -224,7 +213,7 @@ public final class OrderAssistantDemoMain {
             localServices.registerAll(server);
             NettyRpcClient client = null;
             try {
-                InetSocketAddress boundAddress = server.startLocal("127.0.0.1", 0);
+                InetSocketAddress boundAddress = server.startLocal("127.0.0.1", 0, localServices.sessions::authenticate);
                 Properties clientProps = new Properties();
                 clientProps.setProperty("rpc.request.timeout-millis", "5000");
                 client = new NettyRpcClient(RpcClientConfig.from(clientProps), req -> boundAddress);
@@ -232,7 +221,7 @@ public final class OrderAssistantDemoMain {
                 Channel sharedChannel = client.getChannel(boundAddress);
                 String initialChannelId = sharedChannel.id().asShortText();
 
-                AuditingRpcTransport transport = new AuditingRpcTransport(client);
+                AuditingRpcTransport transport = new AuditingRpcTransport(localServices.sessions.first.bind(client));
                 RpcClientProxy proxy = new RpcClientProxy(
                         transport, RpcServiceConfig.builder().group("").version("").build());
 
@@ -245,7 +234,7 @@ public final class OrderAssistantDemoMain {
                         proxy.getAsyncProxy(AsyncLogisticsService.class, LogisticsService.class),
                         proxy.getAsyncProxy(AsyncInventoryService.class, InventoryService.class),
                         transport,
-                        LocalOrderServices.FIXED_PRINCIPAL,
+                        localServices.sessions.first.principal(),
                         20,
                         60_000L);
                 return new LocalDemoRuntime(

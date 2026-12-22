@@ -1,10 +1,12 @@
 package github.javaguide.ai.order.tool;
 
+import github.javaguide.ai.order.TaskDeadline;
 import github.javaguide.ai.order.api.AsyncInventoryService;
 import github.javaguide.ai.order.api.AsyncLogisticsService;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.exception.RpcException;
 import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.ai.tool.execution.ToolExecutionException;
 import tools.jackson.core.StreamReadFeature;
@@ -13,9 +15,13 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -36,21 +42,20 @@ import java.util.regex.Pattern;
  * with actual RPC {@code requestId}s.
  *
  * <p>Both synchronous {@link ToolCallback} invocations and asynchronous parallel downstream
- * branches reuse the same registered {@code toolCallbacks} map and validation pipeline. Parallel
+ * branches reuse the same registered tool map and validation pipeline. Parallel
  * branches dispatch through pre-wired {@link AsyncLogisticsService} / {@link AsyncInventoryService}
  * proxies because Spring AI's {@code ToolCallback.call(String)} is synchronous, while callers
  * cannot supply arbitrary invocation targets.</p>
  */
 public final class ReadOnlyToolGuardrail {
 
-    private static final Map<String, String> ALLOWED_TOOL_PARAM = Map.of(
-            OrderQueryTools.TOOL_QUERY_ORDER, "orderId",
-            OrderQueryTools.TOOL_QUERY_LOGISTICS, "trackingNo",
-            OrderQueryTools.TOOL_QUERY_INVENTORY, "skuId"
-    );
+    private static final Set<String> ALLOWED_TOOLS = Set.of(
+            OrderQueryTools.TOOL_QUERY_ORDER, OrderQueryTools.TOOL_QUERY_LOGISTICS,
+            OrderQueryTools.TOOL_QUERY_INVENTORY);
 
     private static final Set<String> FORBIDDEN_IDENTITY_PARAMS = Set.of(
-            "userid", "ownerid", "principal", "tenantid", "role", "accountid", "token", "authorization"
+            "userid", "ownerid", "principal", "tenantid", "role", "accountid", "token", "authorization",
+            "credential", "sessionid"
     );
 
     private static final Pattern SAFE_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,32}$");
@@ -61,7 +66,10 @@ public final class ReadOnlyToolGuardrail {
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .build();
-    private final Map<String, ToolCallback> toolCallbacks;
+    private record RegisteredTool(ToolCallback callback, ToolDefinition definition, String parameter) {
+    }
+
+    private final Map<String, RegisteredTool> tools;
     private final AsyncLogisticsService asyncLogisticsService;
     private final AsyncInventoryService asyncInventoryService;
     private final AuditingRpcTransport auditingTransport;
@@ -92,7 +100,12 @@ public final class ReadOnlyToolGuardrail {
                                  int maxCallsPerWindow,
                                  long windowMillis,
                                  LongSupplier nanoTimeSource) {
-        this.toolCallbacks = Map.copyOf(Objects.requireNonNull(toolCallbacks, "toolCallbacks"));
+        Map<String, RegisteredTool> registered = new HashMap<>();
+        toolCallbacks.forEach((name, callback) -> {
+            ToolDefinition definition = callback.getToolDefinition();
+            registered.put(name, new RegisteredTool(callback, definition, validateDefinition(name, definition)));
+        });
+        this.tools = Map.copyOf(registered);
         this.asyncLogisticsService = Objects.requireNonNull(asyncLogisticsService, "asyncLogisticsService");
         this.asyncInventoryService = Objects.requireNonNull(asyncInventoryService, "asyncInventoryService");
         this.auditingTransport = Objects.requireNonNull(auditingTransport, "auditingTransport");
@@ -105,15 +118,45 @@ public final class ReadOnlyToolGuardrail {
         this.nanoTimeSource = Objects.requireNonNull(nanoTimeSource, "nanoTimeSource");
     }
 
+    // This demo only binds a single required string. Reject schema drift before exposing a tool.
+    private String validateDefinition(String name, ToolDefinition definition) {
+        if (!ALLOWED_TOOLS.contains(name) || !name.equals(definition.name())) {
+            throw new IllegalArgumentException("Unexpected read-only tool registration: " + name);
+        }
+        JsonNode schema = strictObjectMapper.readTree(definition.inputSchema());
+        JsonNode properties = schema.path("properties");
+        JsonNode required = schema.path("required");
+        if (!"object".equals(schema.path("type").asString(""))
+                || !properties.isObject() || properties.size() != 1
+                || !required.isArray() || required.size() != 1
+                || !schema.path("additionalProperties").isBoolean()
+                || schema.get("additionalProperties").asBoolean()) {
+            throw new IllegalArgumentException("Expected one required property for " + name);
+        }
+        String parameter = properties.propertyNames().iterator().next();
+        boolean matchesMethod = Arrays.stream(OrderQueryTools.class.getDeclaredMethods())
+                .filter(method -> method.isAnnotationPresent(Tool.class))
+                .filter(method -> name.equals(method.getAnnotation(Tool.class).name()))
+                .anyMatch(method -> method.getParameterCount() == 1
+                        && method.getParameterTypes()[0] == String.class
+                        && parameter.equals(method.getParameters()[0].getName()));
+        if (!matchesMethod || !parameter.equals(required.get(0).asString(""))
+                || !"string".equals(properties.get(parameter).path("type").asString(""))
+                || FORBIDDEN_IDENTITY_PARAMS.contains(parameter.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("Tool schema does not match the query method: " + name);
+        }
+        return parameter;
+    }
+
     public boolean isWhitelistedTool(String toolName) {
-        return toolName != null && ALLOWED_TOOL_PARAM.containsKey(toolName);
+        return toolName != null && tools.containsKey(toolName);
     }
 
     /** Returns the registered Spring AI {@link ToolDefinition}s in deterministic name order. */
     public List<ToolDefinition> getRegisteredToolDefinitions() {
-        return toolCallbacks.entrySet().stream()
+        return tools.entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
-                .map(entry -> entry.getValue().getToolDefinition())
+                .map(entry -> entry.getValue().definition())
                 .toList();
     }
 
@@ -123,10 +166,10 @@ public final class ReadOnlyToolGuardrail {
      * before dispatching.
      */
     public ParamValidation validateArguments(String toolName, String rawJsonArgs) {
-        String expectedParam = toolName == null ? null : ALLOWED_TOOL_PARAM.get(toolName);
-        if (expectedParam == null || !toolCallbacks.containsKey(toolName)) {
+        if (!isWhitelistedTool(toolName)) {
             return ParamValidation.fail("UNAUTHORIZED_TOOL", "Tool is not in read-only whitelist");
         }
+        String expectedParam = tools.get(toolName).parameter();
         if (rawJsonArgs == null || rawJsonArgs.isBlank()) {
             return ParamValidation.fail("INVALID_ARGUMENT", "Tool arguments must not be blank");
         }
@@ -146,7 +189,7 @@ public final class ReadOnlyToolGuardrail {
         }
 
         for (String fieldName : root.propertyNames()) {
-            if (FORBIDDEN_IDENTITY_PARAMS.contains(fieldName.toLowerCase())) {
+            if (FORBIDDEN_IDENTITY_PARAMS.contains(fieldName.toLowerCase(Locale.ROOT))) {
                 return ParamValidation.fail("FORBIDDEN_IDENTITY_PARAM",
                         "Extra identity parameters are forbidden");
             }
@@ -187,16 +230,19 @@ public final class ReadOnlyToolGuardrail {
             return ToolOutcome.rejected(sanitizeToolName(toolName), validation.code(), validation.message());
         }
 
-        ToolCallback callback = toolCallbacks.get(toolName);
-        auditingTransport.clearLastRequestId();
+        ToolCallback callback = tools.get(toolName).callback();
+        var invocation = auditingTransport.begin(budget.deadline());
         try {
             // Pass canonical re-serialized JSON so execution parser sees exact validated input.
-            String jsonResult = callback.call(validation.canonicalJson());
-            String requestId = auditingTransport.consumeLastRequestId();
+            String jsonResult = budget.deadline().call(() ->
+                    invocation.run(() -> callback.call(validation.canonicalJson())));
+            String requestId = invocation.requestId();
             recordAudit(taskId, toolName, requestId, startNanos, "OK", "OK");
             return ToolOutcome.success(toolName, requestId, jsonResult, null);
+        } catch (TimeoutException e) {
+            return timeout(taskId, toolName, invocation.requestId(), startNanos, "Task deadline exceeded");
         } catch (RuntimeException e) {
-            String requestId = auditingTransport.consumeLastRequestId();
+            String requestId = invocation.requestId();
             RpcStatusCode statusCode = extractStatusCode(e);
             String code = statusCode != null ? statusCode.name() : "TOOL_ERROR";
             String safeMessage = statusCode != null ? statusCode.getMessage() : "Tool execution failed";
@@ -223,10 +269,10 @@ public final class ReadOnlyToolGuardrail {
                     ToolOutcome.rejected(sanitizeToolName(toolName), validation.code(), validation.message()));
         }
 
-        auditingTransport.clearLastRequestId();
+        var invocation = auditingTransport.begin(budget.deadline());
         CompletableFuture<?> rpcFuture;
         try {
-            rpcFuture = switch (toolName) {
+            rpcFuture = invocation.run(() -> switch (toolName) {
                 case OrderQueryTools.TOOL_QUERY_LOGISTICS ->
                         asyncLogisticsService.queryLogistics(validation.paramValue());
                 case OrderQueryTools.TOOL_QUERY_INVENTORY ->
@@ -235,9 +281,9 @@ public final class ReadOnlyToolGuardrail {
                     recordAudit(taskId, toolName, "none", startNanos, "REJECTED", "UNAUTHORIZED_TOOL");
                     yield null;
                 }
-            };
+            });
         } catch (RuntimeException e) {
-            String requestId = auditingTransport.consumeLastRequestId();
+            String requestId = invocation.requestId();
             RpcStatusCode statusCode = extractStatusCode(e);
             String code = statusCode != null ? statusCode.name() : "TOOL_ERROR";
             recordAudit(taskId, toolName, requestId, startNanos, "ERROR", code);
@@ -250,10 +296,16 @@ public final class ReadOnlyToolGuardrail {
                             "UNAUTHORIZED_TOOL", "Tool does not support async downstream dispatch"));
         }
 
-        String requestId = auditingTransport.consumeLastRequestId();
-        return rpcFuture
-                .orTimeout(timeoutMillis, TimeUnit.MILLISECONDS)
+        String requestId = invocation.requestId();
+        long waitNanos = Math.min(TimeUnit.MILLISECONDS.toNanos(timeoutMillis), budget.deadline().remainingNanos());
+        // Timeout the waiting copy so cancellation can still reach the original RPC future.
+        return rpcFuture.copy()
+                .orTimeout(waitNanos, TimeUnit.NANOSECONDS)
                 .handle((value, throwable) -> {
+                    if (budget.deadline().expired()) {
+                        rpcFuture.cancel(true);
+                        return timeout(taskId, toolName, requestId, startNanos, "Task deadline exceeded");
+                    }
                     if (throwable == null) {
                         String json = strictObjectMapper.writeValueAsString(value);
                         recordAudit(taskId, toolName, requestId, startNanos, "OK", "OK");
@@ -261,10 +313,8 @@ public final class ReadOnlyToolGuardrail {
                     }
                     Throwable cause = unwrap(throwable);
                     if (cause instanceof TimeoutException) {
-                        recordAudit(taskId, toolName, requestId, startNanos, "TIMEOUT",
-                                RpcStatusCode.DEADLINE_EXCEEDED.name());
-                        return ToolOutcome.error(toolName, requestId,
-                                RpcStatusCode.DEADLINE_EXCEEDED.name(),
+                        rpcFuture.cancel(true);
+                        return timeout(taskId, toolName, requestId, startNanos,
                                 "Tool timed out after " + timeoutMillis + " ms");
                     }
                     RpcStatusCode statusCode = extractStatusCode(cause);
@@ -273,6 +323,12 @@ public final class ReadOnlyToolGuardrail {
                     recordAudit(taskId, toolName, requestId, startNanos, "ERROR", code);
                     return ToolOutcome.error(toolName, requestId, code, safeMessage);
                 });
+    }
+
+    private ToolOutcome timeout(String taskId, String toolName, String requestId, long startNanos, String message) {
+        String code = RpcStatusCode.DEADLINE_EXCEEDED.name();
+        recordAudit(taskId, toolName, requestId, startNanos, "TIMEOUT", code);
+        return ToolOutcome.error(toolName, requestId, code, message);
     }
 
     public List<AuditRecord> getAuditRecords() {
@@ -287,11 +343,19 @@ public final class ReadOnlyToolGuardrail {
             recordAudit(taskId, toolName, "none", nowNanos, "REJECTED", validation.code());
             return validation;
         }
+        if (budget.deadline().expired()) {
+            recordAudit(taskId, toolName, "none", nowNanos, "TIMEOUT", "DEADLINE_EXCEEDED");
+            return ParamValidation.fail("DEADLINE_EXCEEDED", "Task deadline exceeded");
+        }
         if (!tryAcquireRateLimit(nowNanos)) {
             recordAudit(taskId, toolName, "none", nowNanos, "REJECTED", "RATE_LIMITED");
             return ParamValidation.fail("RATE_LIMITED", "Tool call rate limit exceeded");
         }
         if (!budget.tryConsume()) {
+            if (budget.deadline().expired()) {
+                recordAudit(taskId, toolName, "none", nowNanos, "TIMEOUT", "DEADLINE_EXCEEDED");
+                return ParamValidation.fail("DEADLINE_EXCEEDED", "Task deadline exceeded");
+            }
             recordAudit(taskId, toolName, "none", nowNanos, "REJECTED", "BUDGET_EXHAUSTED");
             return ParamValidation.fail("BUDGET_EXHAUSTED", "Per-task tool call budget exhausted");
         }
@@ -323,7 +387,7 @@ public final class ReadOnlyToolGuardrail {
         if (toolName == null || toolName.isBlank()) {
             return "unknown:<empty>";
         }
-        if (ALLOWED_TOOL_PARAM.containsKey(toolName)) {
+        if (ALLOWED_TOOLS.contains(toolName)) {
             return toolName;
         }
         StringBuilder safe = new StringBuilder("unknown:");
@@ -376,19 +440,29 @@ public final class ReadOnlyToolGuardrail {
         return principal.charAt(0) + "***" + principal.charAt(principal.length() - 1);
     }
 
-    /** Atomic per-task call counter shared across sequential and parallel branches. */
+    /** Construct once per question. The clock starts here, never once per turn. */
     public static final class TaskBudget {
         private final AtomicInteger remaining;
+        private final TaskDeadline deadline;
 
         public TaskBudget(int maxCalls) {
+            this(maxCalls, Duration.ofSeconds(45));
+        }
+
+        public TaskBudget(int maxCalls, Duration timeout) {
+            this.deadline = new TaskDeadline(timeout);
             if (maxCalls < 0) {
                 throw new IllegalArgumentException("maxCalls must be >= 0");
             }
             this.remaining = new AtomicInteger(maxCalls);
         }
 
+        public TaskDeadline deadline() {
+            return deadline;
+        }
+
         public boolean tryConsume() {
-            while (true) {
+            while (!deadline.expired()) {
                 int current = remaining.get();
                 if (current <= 0) {
                     return false;
@@ -397,6 +471,7 @@ public final class ReadOnlyToolGuardrail {
                     return true;
                 }
             }
+            return false;
         }
 
         public int remaining() {

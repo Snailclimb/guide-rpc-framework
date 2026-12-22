@@ -41,6 +41,10 @@ java -cp "example-spring-ai/target/classes:$(cat example-spring-ai/target/runtim
 
 默认运行四组 Mock 场景，分别演示正常发货、未发货、越权查询和物流超时。正常场景中，订单 `10001` 的运单号为 `TRK-9001`，库存为 42 件。物流超时时仍能看到库存，物流状态标为未知。
 
+订单助手按 RPC 返回的业务字段生成最终答复，避免直接展示模型写错的库存数字。每次问答默认最多等待 45 秒，超时会保留已查到的数据。
+
+[双用户并发测试](./example-spring-ai/README.md#在同一条连接上验证两个用户)演示了两个用户共用一条 Netty 连接时，服务端如何逐次验证凭证、检查订单归属。该示例仅限本机回环连接。
+
 要通过 OpenAI 兼容的 Chat Completions 接口接入真实模型（如百炼的 `qwen-plus`），按[示例说明](./example-spring-ai/README.md)配置 `RPC_AI_BASE_URL`、`RPC_AI_MODEL`、`RPC_AI_API_KEY`，在启动类名后加 `--real`。该模式会把问题、工具定义和模拟查询结果发送给模型服务商，可能产生费用。请勿输入敏感数据。
 
 默认构建 `mvn verify` 不包含 Spring AI。运行 `mvn verify -Pai-examples` 可同时验证核心框架和 AI 示例，两种构建都无需真实模型密钥。

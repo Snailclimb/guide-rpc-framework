@@ -37,6 +37,10 @@ java -cp "example-spring-ai/target/classes:$(cat example-spring-ai/target/runtim
 
 The mock model runs four scenarios in Chinese covering a shipped order, an unshipped order, denied access, and a logistics timeout. For order `10001`, look for tracking number `TRK-9001` and 42 units in stock. If logistics times out, the assistant still reports inventory and marks the shipment status as unknown.
 
+The assistant builds the displayed answer from RPC results, so a model cannot overwrite the stock count in the summary. Each question has a default 45-second deadline. The assistant keeps results received before the deadline.
+
+The [two-user test](./example-spring-ai/README.md#在同一条连接上验证两个用户) shares a Netty connection between two users. The server verifies each request and checks order ownership. This example only runs over loopback.
+
 To use an OpenAI-compatible Chat Completions endpoint, set `RPC_AI_BASE_URL`, `RPC_AI_MODEL`, and `RPC_AI_API_KEY` as shown in the [example guide](./example-spring-ai/README.md), then append `--real` to the Java command. This sends the question, tool definitions, and sample results to the provider and may incur charges. Keep sensitive data out of prompts.
 
 The default build (`mvn verify`) excludes Spring AI. Run `mvn verify -Pai-examples` to include the example and its tests. Both builds run without model credentials.

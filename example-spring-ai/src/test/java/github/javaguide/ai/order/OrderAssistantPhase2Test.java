@@ -35,6 +35,7 @@ import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.tool.ToolCallback;
 
 import java.net.InetSocketAddress;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -73,13 +74,13 @@ class OrderAssistantPhase2Test {
         server = new NettyRpcServer(
                 new DefaultServiceProvider(), RpcServerExecutorConfig.of(4, 4, 32));
         localServices.registerAll(server);
-        boundAddress = server.startLocal("127.0.0.1", 0);
+        boundAddress = server.startLocal("127.0.0.1", 0, localServices.sessions::authenticate);
 
         Properties props = new Properties();
         props.setProperty("rpc.request.timeout-millis", "5000");
         client = new NettyRpcClient(RpcClientConfig.from(props), req -> boundAddress);
 
-        auditingTransport = new AuditingRpcTransport(client);
+        auditingTransport = new AuditingRpcTransport(localServices.sessions.first.bind(client));
         RpcClientProxy proxy = new RpcClientProxy(
                 auditingTransport, RpcServiceConfig.builder().group("").version("").build());
 
@@ -199,6 +200,70 @@ class OrderAssistantPhase2Test {
     }
 
     @Test
+    void onlyAnExplicitSingleOrderCanReachTheModel() {
+        var guardrail = defaultGuardrail(10, 60_000L);
+        var runner = new OrderQueryOrchestrator(guardrail, 2000L);
+        ChatModel neverCall = prompt -> { throw new AssertionError("No model call before clarification"); };
+        var budget = new ReadOnlyToolGuardrail.TaskBudget(5);
+        for (String input : new String[]{null, " ", "有库存吗？", "2026-12-22", "SKU-10001", "TRK-10001",
+                "买了 10001 件", "订单 10001/10002", "订单 10001;DROP", "订单 100010", "订单 10001A"}) {
+            var result = runner.execute("missing", input, neverCall, budget);
+            assertEquals("ORDER_ID_MISSING", result.errors().getFirst().code(), input);
+            assertTrue(result.finalSummary().contains("请提供"));
+        }
+        for (String input : List.of("订单 10001 和订单 10002", "订单10001、10002", "订单 10001 和 10002")) {
+            var result = runner.execute("ambiguous", input, neverCall, budget);
+            assertEquals("ORDER_ID_AMBIGUOUS", result.errors().getFirst().code(), input);
+            assertTrue(result.finalSummary().contains("一笔"));
+        }
+        assertEquals(5, budget.remaining());
+        assertEquals(0, localServices.getOrderCallCount());
+        assertEquals(0, localServices.getLogisticsCallCount());
+        assertEquals(0, localServices.getInventoryCallCount());
+        assertTrue(guardrail.getAuditRecords().stream().allMatch(a -> a.requestId().equals("none")));
+
+        for (String input : List.of("10002", "订单号：10002发货了吗？", "query order: 10002",
+                "订单 10002 和订单 10002", "2026-12-22 下单，订单编号 10002，买了 2 件，运单 TRK-10001")) {
+            var result = runner.execute("single", input, new ScriptedOrderChatModel(),
+                    new ReadOnlyToolGuardrail.TaskBudget(5));
+            assertTrue(result.errors().isEmpty(), () -> input + result.errors());
+            assertTrue(result.finalSummary().contains("10002"));
+        }
+        assertEquals(5, localServices.getOrderCallCount());
+    }
+
+    @Test
+    void wrongOrderOfSameUserStopsBeforeAnyRpcOrRetry() {
+        var guardrail = defaultGuardrail(10, 60_000L);
+        var runner = new OrderQueryOrchestrator(guardrail, 2000L);
+        var turns = new AtomicLong();
+        ChatModel model = prompt -> {
+            if (turns.incrementAndGet() > 1) {
+                return textResponse("wrong order");
+            }
+            return toolResponse(List.of(
+                    new AssistantMessage.ToolCall("wrong", "function", "query_order", "{\"orderId\":\"10002\"}"),
+                    new AssistantMessage.ToolCall("retry", "function", "query_order", "{\"orderId\":\"10001\"}")));
+        };
+        var budget = new ReadOnlyToolGuardrail.TaskBudget(5);
+        var result = runner.execute("same-owner", "订单 10001 发货了吗？", model, budget);
+        assertEquals(0, localServices.getOrderCallCount());
+        assertEquals(0, localServices.getLogisticsCallCount());
+        assertEquals(0, localServices.getInventoryCallCount());
+        assertEquals(1, turns.get());
+        assertEquals(5, budget.remaining());
+        assertEquals(1, guardrail.getAuditRecords().size());
+        assertTrue(result.finalSummary().contains("不一致"));
+        assertTrue(result.data().isEmpty());
+        assertEquals("ARGUMENT_MISMATCH", result.errors().getFirst().code());
+        assertFalse(result.finalSummary().contains("10002"));
+        var audit = guardrail.getAuditRecords().getFirst();
+        assertEquals("ARGUMENT_MISMATCH", audit.reason());
+        assertEquals("none", audit.requestId());
+        assertFalse(audit.toString().contains("10002"));
+    }
+
+    @Test
     void nonExistentAndCrossUserOrdersShouldFailWithZeroDownstreamCallsAndNoOtherUserData() {
         ReadOnlyToolGuardrail guardrail = defaultGuardrail(10, 60_000L);
         OrderQueryOrchestrator orchestrator = new OrderQueryOrchestrator(guardrail, 2000L);
@@ -223,6 +288,9 @@ class OrderAssistantPhase2Test {
         assertTrue(crossUser.data().isEmpty());
         assertEquals(RpcStatusCode.PERMISSION_DENIED.name(), crossUser.errors().get(0).code());
         assertTrue(crossUser.finalSummary().contains("PERMISSION_DENIED"), crossUser.finalSummary());
+        var denial = guardrail.getAuditRecords().getLast();
+        assertEquals(localServices.getLastOrderRequestId(), denial.requestId());
+        assertEquals("PERMISSION_DENIED", denial.reason());
         String serialized = crossUser.toString() + guardrail.getAuditRecords();
         assertFalse(serialized.contains("SKU-SECRET-99"));
         assertFalse(serialized.contains("TRK-OTHER-99"));
@@ -269,9 +337,17 @@ class OrderAssistantPhase2Test {
 
         OrderQueryOrchestrator.OrderAggregationResult result;
         try {
+            ScriptedOrderChatModel script = new ScriptedOrderChatModel();
+            ChatModel wrongSummary = prompt -> {
+                ChatResponse reply = script.call(prompt);
+                return reply.getResult().getOutput().hasToolCalls()
+                        ? reply : textResponse("订单尚未发货，库存 24 件。");
+            };
             result = orchestrator.execute(
                     "task-timeout", "订单 10001 发货了吗？还有库存吗？",
-                    new ScriptedOrderChatModel(), new ReadOnlyToolGuardrail.TaskBudget(5));
+                    wrongSummary, new ReadOnlyToolGuardrail.TaskBudget(5));
+            assertTrue(result.finalSummary().contains("已发货"));
+            assertFalse(result.toString().contains("尚未发货"));
 
             assertTrue(logisticsEntered.await(5, TimeUnit.SECONDS));
             assertNotNull(result.data().get("order"));
@@ -303,7 +379,7 @@ class OrderAssistantPhase2Test {
 
         // 1. Out-of-order: query_logistics before query_order
         OrderQueryOrchestrator.OrderAggregationResult beforeOrder = orchestrator.execute(
-                "task-ooo-1", "test",
+                "task-ooo-1", "订单 10001",
                 ScriptedOrderChatModel.singleCustomToolCall(
                         OrderQueryTools.TOOL_QUERY_LOGISTICS, "{\"trackingNo\":\"TRK-9001\"}"),
                 new ReadOnlyToolGuardrail.TaskBudget(5));
@@ -323,7 +399,7 @@ class OrderAssistantPhase2Test {
             return textResponse("done");
         };
         OrderQueryOrchestrator.OrderAggregationResult sameTurn = orchestrator.execute(
-                "task-ooo-2", "test", sameTurnMisbehavingModel, new ReadOnlyToolGuardrail.TaskBudget(5));
+                "task-ooo-2", "订单 10001", sameTurnMisbehavingModel, new ReadOnlyToolGuardrail.TaskBudget(5));
         assertEquals(1, localServices.getOrderCallCount());
         assertEquals(0, localServices.getLogisticsCallCount());
         assertEquals("OUT_OF_ORDER_TOOL_CALL", sameTurn.errors().get(0).code());
@@ -344,7 +420,7 @@ class OrderAssistantPhase2Test {
             return textResponse("done");
         };
         OrderQueryOrchestrator.OrderAggregationResult afterFail = orchestrator.execute(
-                "task-ooo-3", "test", afterFailureModel, new ReadOnlyToolGuardrail.TaskBudget(5));
+                "task-ooo-3", "订单 20001", afterFailureModel, new ReadOnlyToolGuardrail.TaskBudget(5));
         assertEquals(1, localServices.getOrderCallCount());
         assertEquals(0, localServices.getLogisticsCallCount());
         assertTrue(afterFail.errors().stream().anyMatch(e -> "OUT_OF_ORDER_TOOL_CALL".equals(e.code())));
@@ -365,7 +441,7 @@ class OrderAssistantPhase2Test {
             return textResponse("done");
         };
         OrderQueryOrchestrator.OrderAggregationResult unshippedTry = orchestrator.execute(
-                "task-ooo-4", "test", unshippedLogisticsModel, new ReadOnlyToolGuardrail.TaskBudget(5));
+                "task-ooo-4", "订单 10002", unshippedLogisticsModel, new ReadOnlyToolGuardrail.TaskBudget(5));
         assertEquals(1, localServices.getOrderCallCount());
         assertEquals(0, localServices.getLogisticsCallCount());
         assertEquals("ORDER_UNSHIPPED", unshippedTry.errors().get(0).code());
@@ -401,7 +477,7 @@ class OrderAssistantPhase2Test {
             return textResponse("done");
         };
         OrderQueryOrchestrator.OrderAggregationResult mismatchBeforeRes = orchestrator.execute(
-                "task-ooo-5a", "test", mismatchBeforeValidModel, new ReadOnlyToolGuardrail.TaskBudget(5));
+                "task-ooo-5a", "订单 10001", mismatchBeforeValidModel, new ReadOnlyToolGuardrail.TaskBudget(5));
         assertEquals(1, localServices.getOrderCallCount());
         assertEquals(1, localServices.getLogisticsCallCount());
         assertEquals(1, localServices.getInventoryCallCount());
@@ -416,6 +492,14 @@ class OrderAssistantPhase2Test {
         assertEquals(2, mismatchBeforeRes.errors().stream()
                 .filter(e -> "DUPLICATE_TOOL_CALL".equals(e.code())).count());
 
+        var branchAudits = guardrail.getAuditRecords().stream()
+                .filter(a -> a.taskId().equals("task-ooo-5a")).toList();
+        assertEquals(7, branchAudits.size());
+        assertEquals(4, branchAudits.stream().filter(a -> a.requestId().equals("none")
+                && (a.reason().equals("ARGUMENT_MISMATCH") || a.reason().equals("DUPLICATE_TOOL_CALL"))).count());
+        assertEquals(3, branchAudits.stream().filter(a -> !a.requestId().equals("none"))
+                .map(ReadOnlyToolGuardrail.AuditRecord::requestId).distinct().count());
+
         // 5c. Per-turn tool call cap (> MAX_TOOL_CALLS_PER_TURN = 4) must fail explicitly with 0 RPC calls
         localServices.resetCounters();
         ChatModel exceedingPerTurnCapModel = prompt -> toolResponse(List.of(
@@ -425,7 +509,7 @@ class OrderAssistantPhase2Test {
                 new AssistantMessage.ToolCall("x4", "function", OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":\"10001\"}"),
                 new AssistantMessage.ToolCall("x5", "function", OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":\"10001\"}")));
         assertThrows(IllegalStateException.class, () -> orchestrator.execute(
-                "task-ooo-5c", "test", exceedingPerTurnCapModel, new ReadOnlyToolGuardrail.TaskBudget(5)));
+                "task-ooo-5c", "订单 10001", exceedingPerTurnCapModel, new ReadOnlyToolGuardrail.TaskBudget(5)));
         assertEquals(0, localServices.getOrderCallCount());
         assertEquals(0, localServices.getLogisticsCallCount());
         assertEquals(0, localServices.getInventoryCallCount());
@@ -456,7 +540,7 @@ class OrderAssistantPhase2Test {
             return textResponse("done");
         };
         OrderQueryOrchestrator.OrderAggregationResult validThenDupRes = orchestrator.execute(
-                "task-ooo-5b", "test", validThenDuplicateNextTurnModel, new ReadOnlyToolGuardrail.TaskBudget(5));
+                "task-ooo-5b", "订单 10001", validThenDuplicateNextTurnModel, new ReadOnlyToolGuardrail.TaskBudget(5));
         assertEquals(1, localServices.getOrderCallCount());
         assertEquals(1, localServices.getLogisticsCallCount());
         assertEquals(1, localServices.getInventoryCallCount());
@@ -487,7 +571,7 @@ class OrderAssistantPhase2Test {
                 asyncLogisticsService,
                 asyncInventoryService,
                 auditingTransport,
-                LocalOrderServices.FIXED_PRINCIPAL,
+                localServices.sessions.first.principal(),
                 2,
                 60_000L,
                 fakeClockNanos::get);
@@ -502,7 +586,7 @@ class OrderAssistantPhase2Test {
         // 1. Oversized / newline-injected unauthorized tool name -> sanitized in audit
         String nastyToolName = "delete_order\nINJECTED_" + "X".repeat(60);
         OrderQueryOrchestrator.OrderAggregationResult unauth = orchestrator.execute(
-                "task-unauth", "delete",
+                "task-unauth", "订单 10001",
                 ScriptedOrderChatModel.singleCustomToolCall(nastyToolName, "{\"orderId\":\"10001\"}"),
                 new ReadOnlyToolGuardrail.TaskBudget(5));
         assertEquals("UNAUTHORIZED_TOOL", unauth.errors().get(0).code());
@@ -513,16 +597,22 @@ class OrderAssistantPhase2Test {
 
         // 2. Forged identity parameter
         OrderQueryOrchestrator.OrderAggregationResult forged = orchestrator.execute(
-                "task-forged", "forged",
+                "task-forged", "订单 10001",
                 ScriptedOrderChatModel.singleCustomToolCall(
                         OrderQueryTools.TOOL_QUERY_ORDER,
                         "{\"orderId\":\"10001\",\"userId\":\"user-2002\"}"),
                 new ReadOnlyToolGuardrail.TaskBudget(5));
         assertEquals("FORBIDDEN_IDENTITY_PARAM", forged.errors().get(0).code());
 
+        for (String key : List.of("role", "token", "credential", "sessionId")) {
+            var result = guardrail.invokeSync("task-forged-" + key, new ReadOnlyToolGuardrail.TaskBudget(1),
+                    OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":\"10001\",\"" + key + "\":\"admin\"}");
+            assertEquals("FORBIDDEN_IDENTITY_PARAM", result.code());
+        }
+
         // 3. Duplicate JSON keys & trailing tokens & invalid type
         OrderQueryOrchestrator.OrderAggregationResult dupKeys = orchestrator.execute(
-                "task-dup-key", "dup",
+                "task-dup-key", "订单 10001",
                 ScriptedOrderChatModel.singleCustomToolCall(
                         OrderQueryTools.TOOL_QUERY_ORDER,
                         "{\"orderId\":\"10001\",\"orderId\":\"20001\"}"),
@@ -530,7 +620,7 @@ class OrderAssistantPhase2Test {
         assertEquals("INVALID_ARGUMENT", dupKeys.errors().get(0).code());
 
         OrderQueryOrchestrator.OrderAggregationResult trailing = orchestrator.execute(
-                "task-trailing", "trail",
+                "task-trailing", "订单 10001",
                 ScriptedOrderChatModel.singleCustomToolCall(
                         OrderQueryTools.TOOL_QUERY_ORDER,
                         "{\"orderId\":\"10001\"} trailing"),
@@ -538,7 +628,7 @@ class OrderAssistantPhase2Test {
         assertEquals("INVALID_ARGUMENT", trailing.errors().get(0).code());
 
         OrderQueryOrchestrator.OrderAggregationResult badType = orchestrator.execute(
-                "task-bad-type", "bad",
+                "task-bad-type", "订单 10001",
                 ScriptedOrderChatModel.singleCustomToolCall(
                         OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":10001}"),
                 new ReadOnlyToolGuardrail.TaskBudget(5));
@@ -547,10 +637,14 @@ class OrderAssistantPhase2Test {
         // 4. Oversized input (> 256 chars)
         String hugePayload = "{\"orderId\":\"" + "A".repeat(300) + "\"}";
         OrderQueryOrchestrator.OrderAggregationResult oversized = orchestrator.execute(
-                "task-oversize", "huge",
+                "task-oversize", "订单 10001",
                 ScriptedOrderChatModel.singleCustomToolCall(OrderQueryTools.TOOL_QUERY_ORDER, hugePayload),
                 new ReadOnlyToolGuardrail.TaskBudget(5));
         assertEquals("INPUT_TOO_LARGE", oversized.errors().get(0).code());
+
+        assertTrue(guardrail.getAuditRecords().stream().allMatch(a ->
+                a.requestId().equals("none") && a.outcome().equals("REJECTED")));
+        assertFalse(guardrail.getAuditRecords().toString().contains("admin"));
 
         // Zero business RPC calls for all rejected requests above
         assertEquals(0, localServices.getOrderCallCount());
@@ -563,7 +657,7 @@ class OrderAssistantPhase2Test {
                 orderQueryTools.buildToolCallbacks().get(OrderQueryTools.TOOL_QUERY_ORDER));
         ReadOnlyToolGuardrail partialGuardrail = new ReadOnlyToolGuardrail(
                 onlyOrderCallback, asyncLogisticsService, asyncInventoryService,
-                auditingTransport, LocalOrderServices.FIXED_PRINCIPAL, 10, 60_000L);
+                auditingTransport, localServices.sessions.first.principal(), 10, 60_000L);
         ReadOnlyToolGuardrail.ToolOutcome unregisteredAsync = partialGuardrail.invokeAsyncDownstream(
                 "task-unreg", new ReadOnlyToolGuardrail.TaskBudget(3),
                 OrderQueryTools.TOOL_QUERY_LOGISTICS, "{\"trackingNo\":\"TRK-9001\"}", 1000L).join();
@@ -611,6 +705,79 @@ class OrderAssistantPhase2Test {
     }
 
     @Test
+    void taskDeadlineShouldKeepCompletedInventoryAndStopBeforeNextModelTurn() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        localServices.setHooks(() -> {
+            awaitQuietly(release, 5);
+            finished.countDown();
+        }, null);
+        var guardrail = defaultGuardrail(10, 60_000L);
+        var orchestrator = new OrderQueryOrchestrator(guardrail, 4000);
+        var script = new ScriptedOrderChatModel();
+        AtomicLong turns = new AtomicLong();
+        try {
+            var budget = new ReadOnlyToolGuardrail.TaskBudget(5, Duration.ofSeconds(1));
+            var result = orchestrator.execute("slow-logistics", "订单 10001", prompt -> {
+                turns.incrementAndGet();
+                return script.call(prompt);
+            }, budget);
+            assertEquals(2, turns.get());
+            assertEquals(1, localServices.getLogisticsCallCount());
+            assertEquals(List.of("logistics"), result.missing());
+            assertTrue(result.errors().stream().anyMatch(e -> "task".equals(e.toolName())
+                    && "DEADLINE_EXCEEDED".equals(e.code())));
+            assertTrue(result.finalSummary().contains("超时"));
+            assertTrue(result.finalSummary().contains("库存 42 件"));
+            assertTrue(result.finalSummary().contains("物流状态未知"));
+            release.countDown();
+            assertTrue(finished.await(2, TimeUnit.SECONDS));
+            assertFalse(result.data().containsKey("logistics"));
+            assertEquals(2, budget.remaining());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void expiredSynchronousCallbackMustNotStartALateRpc() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        OrderQueryTools slow = new OrderQueryTools(id -> {
+            // Simulate a callback that ignores interruption until it is explicitly released.
+            while (release.getCount() != 0) {
+                try {
+                    if (release.await(5, TimeUnit.SECONDS)) break;
+                    throw new IllegalStateException("test callback was not released");
+                } catch (InterruptedException ignored) {
+                    // Deliberately ignore cancellation to test the transport check.
+                }
+            }
+            try {
+                return directOrderService.queryOrder(id);
+            } finally {
+                finished.countDown();
+            }
+        }, directLogisticsService, sku -> null);
+        var guardrail = new ReadOnlyToolGuardrail(slow.buildToolCallbacks(), asyncLogisticsService,
+                asyncInventoryService, auditingTransport, localServices.sessions.first.principal(), 10, 60_000L);
+        try {
+            var budget = new ReadOnlyToolGuardrail.TaskBudget(5, Duration.ofSeconds(1));
+            var result = new OrderQueryOrchestrator(guardrail, 3000).execute(
+                    "late-order", "订单 10001", new ScriptedOrderChatModel(), budget);
+            assertTrue(result.data().isEmpty());
+            assertEquals("DEADLINE_EXCEEDED", result.errors().get(0).code());
+            release.countDown();
+            assertTrue(finished.await(2, TimeUnit.SECONDS));
+            assertEquals(0, localServices.getOrderCallCount());
+            assertEquals(1, guardrail.getAuditRecords().size());
+            assertEquals("TIMEOUT", guardrail.getAuditRecords().get(0).outcome());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void directRpcCrossUserOrderAndTrackingShouldBeRejectedByServer() {
         RpcRemoteException orderDenied = assertThrows(
                 RpcRemoteException.class, () -> directOrderService.queryOrder("20001"));
@@ -627,7 +794,7 @@ class OrderAssistantPhase2Test {
                 asyncLogisticsService,
                 asyncInventoryService,
                 auditingTransport,
-                LocalOrderServices.FIXED_PRINCIPAL,
+                localServices.sessions.first.principal(),
                 maxCallsPerWindow,
                 windowMillis);
     }

@@ -9,9 +9,11 @@ import github.javaguide.factory.SingletonFactory;
 import github.javaguide.provider.ServiceProvider;
 import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.remoting.constants.RpcConstants;
+import github.javaguide.remoting.dto.CredentialedRequest;
 import github.javaguide.remoting.dto.RpcMessage;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
+import github.javaguide.remoting.handler.RpcRequestHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import org.junit.jupiter.api.BeforeAll;
@@ -40,6 +42,29 @@ class NettyRpcServerHandlerTest {
                 .group("")
                 .version("")
                 .build());
+    }
+
+    @Test
+    void missingOrFailingVerifierRejectsCredentialWithoutRevealingIt() {
+        var broken = new NettyRpcServerHandler(Runnable::run, new RpcRequestHandler(), credential -> {
+            throw new IllegalStateException(credential);
+        });
+        for (var handler : new NettyRpcServerHandler[]{new NettyRpcServerHandler(), broken}) {
+            var channel = new EmbeddedChannel(handler);
+            try {
+                var message = requestMessage("auth-failure", "returnNull");
+                message.setMessageType(RpcConstants.CREDENTIALED_REQUEST_TYPE);
+                message.setData(new CredentialedRequest("demo-secret", (RpcRequest) message.getData()));
+                channel.writeInbound(message);
+                var failure = responseFrom(channel);
+                assertEquals(RpcStatusCode.UNAUTHENTICATED.getCode(), failure.getCode());
+                assertEquals("auth-failure", failure.getRequestId());
+                assertFalse(failure.getMessage().contains("demo-secret"));
+                assertTrue(channel.isActive());
+            } finally {
+                channel.finishAndReleaseAll();
+            }
+        }
     }
 
     @Test

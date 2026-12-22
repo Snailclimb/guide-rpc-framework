@@ -14,8 +14,6 @@ import tools.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Deterministic local scripted Spring AI {@link ChatModel} for testing and demos without any
@@ -26,9 +24,6 @@ import java.util.regex.Pattern;
  * final summary referencing actual order, logistics, and inventory outcomes.</p>
  */
 public final class ScriptedOrderChatModel implements ChatModel {
-
-    private static final Pattern CN_ORDER_PATTERN = Pattern.compile("订单\\s*([A-Za-z0-9_-]+)");
-    private static final Pattern COLON_ORDER_PATTERN = Pattern.compile(":\\s*([A-Za-z0-9_-]+)");
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final AssistantMessage.ToolCall customFirstToolCall;
@@ -57,13 +52,17 @@ public final class ScriptedOrderChatModel implements ChatModel {
 
         // Turn 1: emit initial tool call with JSON-serialized arguments
         if (toolMessages.isEmpty()) {
+            var question = OrderQuestion.parse(prompt.getUserMessage().getText());
+            if (customFirstToolCall == null && question.error() != null) {
+                return textResponse("请明确要查询的订单号。");
+            }
             AssistantMessage.ToolCall firstCall = customFirstToolCall != null
                     ? customFirstToolCall
                     : new AssistantMessage.ToolCall(
                             "call-order-1",
                             "function",
                             OrderQueryTools.TOOL_QUERY_ORDER,
-                            toJson(Map.of("orderId", extractOrderId(prompt.getUserMessage().getText()))));
+                            toJson(Map.of("orderId", question.orderId())));
             return toolCallResponse(List.of(firstCall));
         }
 
@@ -174,21 +173,6 @@ public final class ScriptedOrderChatModel implements ChatModel {
 
     private static ChatResponse textResponse(String content) {
         return new ChatResponse(List.of(new Generation(new AssistantMessage(content))));
-    }
-
-    static String extractOrderId(String userText) {
-        if (userText == null) {
-            return "";
-        }
-        Matcher cnMatcher = CN_ORDER_PATTERN.matcher(userText);
-        if (cnMatcher.find()) {
-            return cnMatcher.group(1);
-        }
-        Matcher colonMatcher = COLON_ORDER_PATTERN.matcher(userText);
-        if (colonMatcher.find()) {
-            return colonMatcher.group(1);
-        }
-        return userText.trim();
     }
 
     private JsonNode parseJson(String raw) {

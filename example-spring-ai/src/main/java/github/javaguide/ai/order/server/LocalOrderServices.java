@@ -19,13 +19,12 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Local in-JVM synchronous Order, Logistics, and Inventory RPC services.
  *
- * <p>Enforces ownership against {@link #FIXED_PRINCIPAL} independently on the server side for both
- * orders and tracking numbers, so even direct RPC calls cannot read another user's records. Also
- * records the server-side {@link RpcContext#getRequestId()} for audit correlation verification.</p>
+ * <p>Order and tracking ownership are checked against the authenticated request principal.
+ * The inventory catalog is shared by authenticated users.</p>
  */
 public final class LocalOrderServices {
 
-    public static final String FIXED_PRINCIPAL = "user-1001";
+    public final DemoSessions sessions = new DemoSessions();
 
     private record OwnedOrder(String ownerId, OrderDto dto) {
     }
@@ -34,18 +33,18 @@ public final class LocalOrderServices {
     }
 
     private final Map<String, OwnedOrder> orders = Map.of(
-            "10001", new OwnedOrder(FIXED_PRINCIPAL,
+            "10001", new OwnedOrder(sessions.first.principal(),
                     new OrderDto("10001", "SKU-BOOK-01", "TRK-9001", "SHIPPED", 8900L)),
-            "10002", new OwnedOrder(FIXED_PRINCIPAL,
+            "10002", new OwnedOrder(sessions.first.principal(),
                     new OrderDto("10002", "SKU-BOOK-02", null, "UNSHIPPED", 5900L)),
-            "20001", new OwnedOrder("user-2002",
+            "20001", new OwnedOrder(sessions.second.principal(),
                     new OrderDto("20001", "SKU-SECRET-99", "TRK-OTHER-99", "SHIPPED", 9900L))
     );
 
     private final Map<String, OwnedLogistics> logistics = Map.of(
-            "TRK-9001", new OwnedLogistics(FIXED_PRINCIPAL,
+            "TRK-9001", new OwnedLogistics(sessions.first.principal(),
                     new LogisticsDto("TRK-9001", "10001", "SF-Express", "IN_TRANSIT", "Hangzhou Hub")),
-            "TRK-OTHER-99", new OwnedLogistics("user-2002",
+            "TRK-OTHER-99", new OwnedLogistics(sessions.second.principal(),
                     new LogisticsDto("TRK-OTHER-99", "20001", "SF-Express", "DELIVERED", "Other User Address"))
     );
 
@@ -67,6 +66,7 @@ public final class LocalOrderServices {
 
     public OrderService orderService() {
         return orderId -> {
+            String principal = requirePrincipal();
             orderCallCount.incrementAndGet();
             lastOrderRequestId.set(currentRequestId());
             if (orderId == null || orderId.isBlank()) {
@@ -76,7 +76,7 @@ public final class LocalOrderServices {
             if (record == null) {
                 throw new RpcServiceException(RpcStatusCode.NOT_FOUND, "Order not found: " + orderId);
             }
-            if (!FIXED_PRINCIPAL.equals(record.ownerId())) {
+            if (!principal.equals(record.ownerId())) {
                 throw new RpcServiceException(RpcStatusCode.PERMISSION_DENIED,
                         "Order does not belong to current principal");
             }
@@ -86,6 +86,7 @@ public final class LocalOrderServices {
 
     public LogisticsService logisticsService() {
         return trackingNo -> {
+            String principal = requirePrincipal();
             logisticsCallCount.incrementAndGet();
             lastLogisticsRequestId.set(currentRequestId());
             if (trackingNo == null || trackingNo.isBlank()) {
@@ -95,7 +96,7 @@ public final class LocalOrderServices {
             if (record == null) {
                 throw new RpcServiceException(RpcStatusCode.NOT_FOUND, "Tracking not found: " + trackingNo);
             }
-            if (!FIXED_PRINCIPAL.equals(record.ownerId())) {
+            if (!principal.equals(record.ownerId())) {
                 throw new RpcServiceException(RpcStatusCode.PERMISSION_DENIED,
                         "Tracking number does not belong to current principal");
             }
@@ -109,6 +110,7 @@ public final class LocalOrderServices {
 
     public InventoryService inventoryService() {
         return skuId -> {
+            requirePrincipal();
             inventoryCallCount.incrementAndGet();
             lastInventoryRequestId.set(currentRequestId());
             if (skuId == null || skuId.isBlank()) {
@@ -176,6 +178,14 @@ public final class LocalOrderServices {
 
     public String getLastInventoryRequestId() {
         return lastInventoryRequestId.get();
+    }
+
+    private static String requirePrincipal() {
+        RpcContext context = RpcContext.current();
+        if (context == null || context.getPrincipal() == null || context.getPrincipal().isBlank()) {
+            throw new RpcServiceException(RpcStatusCode.UNAUTHENTICATED, "Authentication required");
+        }
+        return context.getPrincipal();
     }
 
     private static String currentRequestId() {
