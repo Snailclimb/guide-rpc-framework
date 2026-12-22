@@ -26,8 +26,9 @@
 ## 2. 示例结构（Mock 离线 + `--real` 真实模型）
 
 - **本机 RPC 服务**。订单、物流和库存服务使用回环地址和系统分配的端口，走真实 Netty 连接，无需注册中心。Mock 和真实模型默认都用第一位用户的会话。
-- **手写 Spring AI 只读工具与护栏**（`OrderQueryTools`、`ReadOnlyToolGuardrail`、`AuditingRpcTransport`）：
-  - 白名单仅含 `query_order`、`query_logistics`、`query_inventory`。注册时从 Spring AI 的 `ToolDefinition.inputSchema()` 读取参数名，核对工具名与 Java 方法，要求只有一个必填字符串且不允许额外字段。定义冲突时直接停止初始化。编号格式和数据归属仍由 Java 代码检查。
+- **基于绑定表的 Spring AI 只读工具自动注册与护栏**（`RpcToolRegistrar`、`ReadOnlyToolGuardrail`、`AuditingRpcTransport`，保留 `OrderQueryTools` 作为手写对照）：
+  - `OrderService`、`LogisticsService`、`InventoryService` 三个同步接口直接标注 `@Tool` / `@ToolParam`，由 `RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS` 维护唯一绑定表（限定 `query_order`、`query_logistics`、`query_inventory` 及其声明接口、方法名、预期参数名和返回类型）。启动时校验公开接口直接声明的抽象方法、签名、注解原值与默认选项，全部通过后再按当前会话的 `RpcClientProxy` 创建同步代理并经 `ToolDefinitions.from(method)` 与 `MethodToolCallback.builder()` 组装回调；不扫描类路径、不跨会话缓存代理、注册阶段不发起业务 RPC。物流与库存的并行下游继续复用手动创建的异步代理。
+  - `ReadOnlyToolGuardrail` 共用同一绑定表校验注册进来的 `ToolDefinition`（允许测试和局部场景传入合法子集，订单助手默认入口要求三项齐全）：要求映射键与定义名一致、Schema 仅含一个预期名称的必填字符串字段且 `additionalProperties=false`，定义冲突时直接停止初始化。编号格式和数据归属仍由 Java 代码检查。
   - 严格 JSON 解析（启用 Jackson `STRICT_DUPLICATE_DETECTION` 与 `FAIL_ON_TRAILING_TOKENS`，拒绝重复键、尾随内容、非字符串类型、超长输入与伪造身份参数），并将规范化 JSON 传给 `ToolCallback`，保证校验与执行解析一致。
   - 强制要求非空 `TaskBudget`（不接受 `null` 无限额），并行分支与同步调用共享原子限频与总次数预算。
   - 脱敏审计记录任务号、工具名（未知工具名去控制符并截断）、脱敏主体（`u***1`）、真实 RPC `requestId`、耗时、结果与原因。
@@ -104,7 +105,7 @@ mvn verify -Pai-examples
 
 ```bash
 mvn test -Pai-examples -pl example-spring-ai -am \
-  -Dtest=SpringAiToolCompatibilityTest,ToolDefinitionTest,OrderIdentityTest,OrderAssistantPhase2Test,RealLlmChatClientIntegrationTest \
+  -Dtest=SpringAiToolCompatibilityTest,RpcToolRegistrarTest,ToolDefinitionTest,OrderIdentityTest,OrderAssistantPhase2Test,RealLlmChatClientIntegrationTest \
   -Dsurefire.failIfNoSpecifiedTests=false
 ```
 

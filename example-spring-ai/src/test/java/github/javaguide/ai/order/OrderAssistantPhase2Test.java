@@ -1,5 +1,6 @@
 package github.javaguide.ai.order;
 
+import github.javaguide.ai.OrderAssistantDemoMain;
 import github.javaguide.ai.order.api.AsyncInventoryService;
 import github.javaguide.ai.order.api.AsyncLogisticsService;
 import github.javaguide.ai.order.api.InventoryDto;
@@ -14,6 +15,7 @@ import github.javaguide.ai.order.server.LocalOrderServices;
 import github.javaguide.ai.order.tool.AuditingRpcTransport;
 import github.javaguide.ai.order.tool.OrderQueryTools;
 import github.javaguide.ai.order.tool.ReadOnlyToolGuardrail;
+import github.javaguide.ai.order.tool.RpcToolRegistrar;
 import github.javaguide.config.RpcClientConfig;
 import github.javaguide.config.RpcServerExecutorConfig;
 import github.javaguide.config.RpcServiceConfig;
@@ -33,12 +35,15 @@ import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.annotation.Tool;
+import org.springframework.ai.tool.annotation.ToolParam;
 
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -62,11 +67,13 @@ class OrderAssistantPhase2Test {
     private NettyRpcClient client;
     private InetSocketAddress boundAddress;
     private AuditingRpcTransport auditingTransport;
+    private RpcClientProxy clientProxy;
     private OrderService directOrderService;
     private LogisticsService directLogisticsService;
+    private InventoryService directInventoryService;
     private AsyncLogisticsService asyncLogisticsService;
     private AsyncInventoryService asyncInventoryService;
-    private OrderQueryTools orderQueryTools;
+    private Map<String, ToolCallback> registeredTools;
 
     @BeforeEach
     void setUp() {
@@ -81,17 +88,17 @@ class OrderAssistantPhase2Test {
         client = new NettyRpcClient(RpcClientConfig.from(props), req -> boundAddress);
 
         auditingTransport = new AuditingRpcTransport(localServices.sessions.first.bind(client));
-        RpcClientProxy proxy = new RpcClientProxy(
+        clientProxy = new RpcClientProxy(
                 auditingTransport, RpcServiceConfig.builder().group("").version("").build());
 
-        directOrderService = proxy.getProxy(OrderService.class);
-        directLogisticsService = proxy.getProxy(LogisticsService.class);
-        InventoryService directInventoryService = proxy.getProxy(InventoryService.class);
-        asyncLogisticsService = proxy.getAsyncProxy(AsyncLogisticsService.class, LogisticsService.class);
-        asyncInventoryService = proxy.getAsyncProxy(AsyncInventoryService.class, InventoryService.class);
+        directOrderService = clientProxy.getProxy(OrderService.class);
+        directLogisticsService = clientProxy.getProxy(LogisticsService.class);
+        directInventoryService = clientProxy.getProxy(InventoryService.class);
+        asyncLogisticsService = clientProxy.getAsyncProxy(AsyncLogisticsService.class, LogisticsService.class);
+        asyncInventoryService = clientProxy.getAsyncProxy(AsyncInventoryService.class, InventoryService.class);
 
-        orderQueryTools = new OrderQueryTools(
-                directOrderService, directLogisticsService, directInventoryService);
+        registeredTools = OrderAssistantDemoMain.registerOrderAssistantTools(
+                clientProxy, RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.values());
     }
 
     @AfterEach
@@ -108,6 +115,8 @@ class OrderAssistantPhase2Test {
     @Test
     void allThreeRealToolCallbacksShouldMatchDirectRpcAndServerRpcContextRequestId() {
         OrderDto directOrder = directOrderService.queryOrder("10001");
+        LogisticsDto directLogistics = directLogisticsService.queryLogistics("TRK-9001");
+        InventoryDto directInventory = directInventoryService.queryInventory("SKU-BOOK-01");
         localServices.resetCounters();
 
         ReadOnlyToolGuardrail guardrail = defaultGuardrail(10, 60_000L);
@@ -119,24 +128,82 @@ class OrderAssistantPhase2Test {
         assertEquals(localServices.getLastOrderRequestId(), orderOut.requestId());
         assertTrue(orderOut.jsonPayload().contains("\"orderId\":\"" + directOrder.getOrderId() + "\""));
         assertTrue(orderOut.jsonPayload().contains("\"skuId\":\"" + directOrder.getSkuId() + "\""));
+        assertTrue(orderOut.jsonPayload().contains("\"trackingNo\":\"" + directOrder.getTrackingNo() + "\""));
 
         ReadOnlyToolGuardrail.ToolOutcome logisticsOut = guardrail.invokeSync(
                 "task-02", budget, OrderQueryTools.TOOL_QUERY_LOGISTICS, "{\"trackingNo\":\"TRK-9001\"}");
         assertTrue(logisticsOut.success());
         assertEquals(localServices.getLastLogisticsRequestId(), logisticsOut.requestId());
-        assertTrue(logisticsOut.jsonPayload().contains("\"carrier\":\"SF-Express\""));
+        assertTrue(logisticsOut.jsonPayload().contains("\"carrier\":\"" + directLogistics.getCarrier() + "\""));
+        assertTrue(logisticsOut.jsonPayload().contains("\"status\":\"" + directLogistics.getStatus() + "\""));
 
         ReadOnlyToolGuardrail.ToolOutcome inventoryOut = guardrail.invokeSync(
                 "task-02", budget, OrderQueryTools.TOOL_QUERY_INVENTORY, "{\"skuId\":\"SKU-BOOK-01\"}");
         assertTrue(inventoryOut.success());
         assertEquals(localServices.getLastInventoryRequestId(), inventoryOut.requestId());
-        assertTrue(inventoryOut.jsonPayload().contains("\"availableStock\":42"));
+        assertTrue(inventoryOut.jsonPayload().contains("\"availableStock\":" + directInventory.getAvailableStock()));
+        assertTrue(inventoryOut.jsonPayload().contains("\"warehouse\":\"" + directInventory.getWarehouse() + "\""));
 
         List<ReadOnlyToolGuardrail.AuditRecord> audits = guardrail.getAuditRecords();
         assertEquals(3, audits.size());
         assertEquals(localServices.getLastOrderRequestId(), audits.get(0).requestId());
         assertEquals(localServices.getLastLogisticsRequestId(), audits.get(1).requestId());
         assertEquals(localServices.getLastInventoryRequestId(), audits.get(2).requestId());
+        assertEquals(3, Set.of(
+                audits.get(0).requestId(), audits.get(1).requestId(), audits.get(2).requestId()).size());
+    }
+
+    @Test
+    void orderAssistantEntryRejectsMissingDuplicateOrSubstitutedBindingsAndAsyncRequiresRegistration() {
+        var defaultOrder = RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.get(OrderQueryTools.TOOL_QUERY_ORDER);
+        var defaultLogistics = RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.get(OrderQueryTools.TOOL_QUERY_LOGISTICS);
+        var defaultInventory = RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.get(OrderQueryTools.TOOL_QUERY_INVENTORY);
+
+        List<RpcToolRegistrar.ToolBinding> missingInventory = List.of(defaultOrder, defaultLogistics);
+        assertThrows(IllegalArgumentException.class, () ->
+                OrderAssistantDemoMain.registerOrderAssistantTools(clientProxy, missingInventory));
+
+        List<RpcToolRegistrar.ToolBinding> duplicateWithMissing = List.of(
+                defaultOrder, defaultOrder, defaultLogistics);
+        assertThrows(IllegalArgumentException.class, () ->
+                OrderAssistantDemoMain.registerOrderAssistantTools(clientProxy, duplicateWithMissing));
+
+        // Same tool name, same parameter name, same DTO return type, but different interface/method.
+        var shadowOrderBinding = new RpcToolRegistrar.ToolBinding(
+                OrderQueryTools.TOOL_QUERY_ORDER,
+                ShadowOrderService.class, "anotherQuery", "orderId", OrderDto.class);
+        List<RpcToolRegistrar.ToolBinding> substitutedOrder = List.of(
+                shadowOrderBinding, defaultLogistics, defaultInventory);
+        assertThrows(IllegalArgumentException.class, () ->
+                OrderAssistantDemoMain.registerOrderAssistantTools(clientProxy, substitutedOrder));
+
+        assertEquals(0, localServices.getOrderCallCount());
+        assertEquals(0, localServices.getLogisticsCallCount());
+        assertEquals(0, localServices.getInventoryCallCount());
+
+        Map<String, ToolCallback> orderOnly = RpcToolRegistrar.register(
+                clientProxy, List.of(defaultOrder));
+        ReadOnlyToolGuardrail orderOnlyGuardrail = new ReadOnlyToolGuardrail(
+                orderOnly,
+                asyncLogisticsService,
+                asyncInventoryService,
+                auditingTransport,
+                localServices.sessions.first.principal(),
+                10,
+                60_000L);
+        var budget = new ReadOnlyToolGuardrail.TaskBudget(5);
+        ReadOnlyToolGuardrail.ToolOutcome rejected = orderOnlyGuardrail.invokeAsyncDownstream(
+                "task-order-only", budget, OrderQueryTools.TOOL_QUERY_LOGISTICS,
+                "{\"trackingNo\":\"TRK-9001\"}", 1000L).join();
+        assertFalse(rejected.success());
+        assertEquals("UNAUTHORIZED_TOOL", rejected.code());
+        assertEquals("none", rejected.requestId());
+        assertEquals(0, localServices.getLogisticsCallCount());
+    }
+
+    public interface ShadowOrderService {
+        @Tool(name = OrderQueryTools.TOOL_QUERY_ORDER, description = "Shadow order query")
+        OrderDto anotherQuery(@ToolParam(required = true, description = "Order identifier") String orderId);
     }
 
     @Test
@@ -567,7 +634,7 @@ class OrderAssistantPhase2Test {
     void guardrailsShouldRejectNullBudgetDuplicateKeysTrailingTokensMalformedUnknownToolRateLimitAndBudget() {
         AtomicLong fakeClockNanos = new AtomicLong(1_000_000_000L);
         ReadOnlyToolGuardrail guardrail = new ReadOnlyToolGuardrail(
-                orderQueryTools.buildToolCallbacks(),
+                registeredTools,
                 asyncLogisticsService,
                 asyncInventoryService,
                 auditingTransport,
@@ -654,7 +721,7 @@ class OrderAssistantPhase2Test {
         // 5. Async downstream cannot bypass callback registration check
         Map<String, ToolCallback> onlyOrderCallback = Map.of(
                 OrderQueryTools.TOOL_QUERY_ORDER,
-                orderQueryTools.buildToolCallbacks().get(OrderQueryTools.TOOL_QUERY_ORDER));
+                registeredTools.get(OrderQueryTools.TOOL_QUERY_ORDER));
         ReadOnlyToolGuardrail partialGuardrail = new ReadOnlyToolGuardrail(
                 onlyOrderCallback, asyncLogisticsService, asyncInventoryService,
                 auditingTransport, localServices.sessions.first.principal(), 10, 60_000L);
@@ -790,7 +857,7 @@ class OrderAssistantPhase2Test {
 
     private ReadOnlyToolGuardrail defaultGuardrail(int maxCallsPerWindow, long windowMillis) {
         return new ReadOnlyToolGuardrail(
-                orderQueryTools.buildToolCallbacks(),
+                registeredTools,
                 asyncLogisticsService,
                 asyncInventoryService,
                 auditingTransport,

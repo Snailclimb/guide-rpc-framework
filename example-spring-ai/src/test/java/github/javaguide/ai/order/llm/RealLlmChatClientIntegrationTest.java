@@ -7,12 +7,11 @@ import github.javaguide.ai.order.api.AsyncInventoryService;
 import github.javaguide.ai.order.api.AsyncLogisticsService;
 import github.javaguide.ai.order.api.InventoryService;
 import github.javaguide.ai.order.api.LogisticsService;
-import github.javaguide.ai.order.api.OrderService;
 import github.javaguide.ai.order.orchestrator.OrderQueryOrchestrator;
 import github.javaguide.ai.order.server.LocalOrderServices;
 import github.javaguide.ai.order.tool.AuditingRpcTransport;
-import github.javaguide.ai.order.tool.OrderQueryTools;
 import github.javaguide.ai.order.tool.ReadOnlyToolGuardrail;
+import github.javaguide.ai.order.tool.RpcToolRegistrar;
 import github.javaguide.config.RpcClientConfig;
 import github.javaguide.config.RpcServerExecutorConfig;
 import github.javaguide.config.RpcServiceConfig;
@@ -86,12 +85,9 @@ class RealLlmChatClientIntegrationTest {
 
         RpcClientProxy proxy = new RpcClientProxy(
                 auditingTransport, RpcServiceConfig.builder().group("").version("").build());
-        OrderQueryTools tools = new OrderQueryTools(
-                proxy.getProxy(OrderService.class),
-                proxy.getProxy(LogisticsService.class),
-                proxy.getProxy(InventoryService.class));
         guardrail = new ReadOnlyToolGuardrail(
-                tools.buildToolCallbacks(),
+                OrderAssistantDemoMain.registerOrderAssistantTools(
+                        proxy, RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.values()),
                 proxy.getAsyncProxy(AsyncLogisticsService.class, LogisticsService.class),
                 proxy.getAsyncProxy(AsyncInventoryService.class, InventoryService.class),
                 auditingTransport,
@@ -128,11 +124,15 @@ class RealLlmChatClientIntegrationTest {
     private void checkMultiTurnAnswer(String modelAnswer) throws Exception {
         List<JsonNode> capturedRequests = new CopyOnWriteArrayList<>();
         List<String> capturedAuthHeaders = new CopyOnWriteArrayList<>();
+        List<Integer> rpcCountBeforeTurn = new CopyOnWriteArrayList<>();
         AtomicInteger turnCounter = new AtomicInteger();
 
         String baseUrl = startLoopbackHttpServer((exchange, body) -> {
             capturedAuthHeaders.add(exchange.getRequestHeaders().getFirst("Authorization"));
             capturedRequests.add(objectMapper.readTree(body));
+            rpcCountBeforeTurn.add(localServices.getOrderCallCount()
+                    + localServices.getLogisticsCallCount()
+                    + localServices.getInventoryCallCount());
             int turn = turnCounter.incrementAndGet();
             if (turn == 1) {
                 writeJson(exchange, 200, toolCallsResponseJson("tool_calls", List.of(
@@ -184,6 +184,8 @@ class RealLlmChatClientIntegrationTest {
         assertTrue(overlapped.get(), "Parallel logistics & inventory RPCs must overlap on the server");
         assertEquals(channelId, rpcClient.getChannel(rpcBoundAddress).id().asShortText());
         assertEquals(3, capturedRequests.size());
+        assertEquals(List.of(0, 1, 3), rpcCountBeforeTurn,
+                "3-turn Q&A must dispatch 1 RPC after turn 1, 2 RPCs after turn 2, and 0 RPCs on turn 3");
         assertEquals(1, localServices.getOrderCallCount());
         assertEquals(1, localServices.getLogisticsCallCount());
         assertEquals(1, localServices.getInventoryCallCount());

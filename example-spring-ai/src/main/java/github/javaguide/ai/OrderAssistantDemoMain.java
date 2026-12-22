@@ -4,7 +4,6 @@ import github.javaguide.ai.order.api.AsyncInventoryService;
 import github.javaguide.ai.order.api.AsyncLogisticsService;
 import github.javaguide.ai.order.api.InventoryService;
 import github.javaguide.ai.order.api.LogisticsService;
-import github.javaguide.ai.order.api.OrderService;
 import github.javaguide.ai.order.llm.OpenAiCompatibleChatModel;
 import github.javaguide.ai.order.llm.RealLlmConfig;
 import github.javaguide.ai.order.llm.RealLlmException;
@@ -12,8 +11,8 @@ import github.javaguide.ai.order.orchestrator.OrderQueryOrchestrator;
 import github.javaguide.ai.order.orchestrator.ScriptedOrderChatModel;
 import github.javaguide.ai.order.server.LocalOrderServices;
 import github.javaguide.ai.order.tool.AuditingRpcTransport;
-import github.javaguide.ai.order.tool.OrderQueryTools;
 import github.javaguide.ai.order.tool.ReadOnlyToolGuardrail;
+import github.javaguide.ai.order.tool.RpcToolRegistrar;
 import github.javaguide.config.RpcClientConfig;
 import github.javaguide.config.RpcServerExecutorConfig;
 import github.javaguide.config.RpcServiceConfig;
@@ -22,9 +21,11 @@ import github.javaguide.proxy.RpcClientProxy;
 import github.javaguide.remoting.transport.netty.client.NettyRpcClient;
 import github.javaguide.remoting.transport.netty.server.NettyRpcServer;
 import io.netty.channel.Channel;
+import org.springframework.ai.tool.ToolCallback;
 
 import java.io.PrintStream;
 import java.net.InetSocketAddress;
+import java.util.Collection;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
@@ -183,6 +184,22 @@ public final class OrderAssistantDemoMain {
         }
     }
 
+    /**
+     * Registers synchronous RPC tools for the order assistant and requires the exact default set of
+     * three read-only bindings (no missing, duplicated, extra, or substituted interfaces/methods).
+     */
+    public static Map<String, ToolCallback> registerOrderAssistantTools(
+            RpcClientProxy proxy, Collection<RpcToolRegistrar.ToolBinding> bindings) {
+        var expected = RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.values();
+        if (expected.size() != 3 || bindings == null
+                || bindings.size() != expected.size() || !bindings.containsAll(expected)) {
+            throw new IllegalArgumentException(
+                    "Order assistant requires the exact default bindings for "
+                            + RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.keySet());
+        }
+        return RpcToolRegistrar.register(proxy, expected);
+    }
+
     /** Shared local loopback Netty RPC server, client, proxies, tools, and guardrail runtime. */
     private static final class LocalDemoRuntime implements AutoCloseable {
         final LocalOrderServices localServices;
@@ -225,12 +242,10 @@ public final class OrderAssistantDemoMain {
                 RpcClientProxy proxy = new RpcClientProxy(
                         transport, RpcServiceConfig.builder().group("").version("").build());
 
-                OrderQueryTools tools = new OrderQueryTools(
-                        proxy.getProxy(OrderService.class),
-                        proxy.getProxy(LogisticsService.class),
-                        proxy.getProxy(InventoryService.class));
+                Map<String, ToolCallback> toolCallbacks = registerOrderAssistantTools(
+                        proxy, RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.values());
                 ReadOnlyToolGuardrail guardrail = new ReadOnlyToolGuardrail(
-                        tools.buildToolCallbacks(),
+                        toolCallbacks,
                         proxy.getAsyncProxy(AsyncLogisticsService.class, LogisticsService.class),
                         proxy.getAsyncProxy(AsyncInventoryService.class, InventoryService.class),
                         transport,
