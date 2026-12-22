@@ -9,6 +9,7 @@ import github.javaguide.ai.order.llm.RealLlmConfig;
 import github.javaguide.ai.order.llm.RealLlmException;
 import github.javaguide.ai.order.orchestrator.OrderQueryOrchestrator;
 import github.javaguide.ai.order.orchestrator.ScriptedOrderChatModel;
+import github.javaguide.ai.order.server.DemoSessions;
 import github.javaguide.ai.order.server.LocalOrderServices;
 import github.javaguide.ai.order.tool.AuditingRpcTransport;
 import github.javaguide.ai.order.tool.ReadOnlyToolGuardrail;
@@ -201,7 +202,7 @@ public final class OrderAssistantDemoMain {
     }
 
     /** Shared local loopback Netty RPC server, client, proxies, tools, and guardrail runtime. */
-    private static final class LocalDemoRuntime implements AutoCloseable {
+    static final class LocalDemoRuntime implements AutoCloseable {
         final LocalOrderServices localServices;
         final NettyRpcServer server;
         final NettyRpcClient client;
@@ -225,12 +226,23 @@ public final class OrderAssistantDemoMain {
 
         static LocalDemoRuntime start() {
             LocalOrderServices localServices = new LocalOrderServices();
+            return start(localServices, localServices.sessions, 20, 60_000L);
+        }
+
+        static LocalDemoRuntime start(DemoSessions sessions, int maxCallsPerWindow, long windowMillis) {
+            return start(new LocalOrderServices(), sessions, maxCallsPerWindow, windowMillis);
+        }
+
+        private static LocalDemoRuntime start(LocalOrderServices localServices,
+                                              DemoSessions sessions,
+                                              int maxCallsPerWindow,
+                                              long windowMillis) {
             NettyRpcServer server = new NettyRpcServer(
                     new DefaultServiceProvider(), RpcServerExecutorConfig.of(4, 4, 32));
             localServices.registerAll(server);
             NettyRpcClient client = null;
             try {
-                InetSocketAddress boundAddress = server.startLocal("127.0.0.1", 0, localServices.sessions::authenticate);
+                InetSocketAddress boundAddress = server.startLocal("127.0.0.1", 0, sessions::authenticate);
                 Properties clientProps = new Properties();
                 clientProps.setProperty("rpc.request.timeout-millis", "5000");
                 client = new NettyRpcClient(RpcClientConfig.from(clientProps), req -> boundAddress);
@@ -238,7 +250,7 @@ public final class OrderAssistantDemoMain {
                 Channel sharedChannel = client.getChannel(boundAddress);
                 String initialChannelId = sharedChannel.id().asShortText();
 
-                AuditingRpcTransport transport = new AuditingRpcTransport(localServices.sessions.first.bind(client));
+                AuditingRpcTransport transport = new AuditingRpcTransport(sessions.first.bind(client));
                 RpcClientProxy proxy = new RpcClientProxy(
                         transport, RpcServiceConfig.builder().group("").version("").build());
 
@@ -249,9 +261,9 @@ public final class OrderAssistantDemoMain {
                         proxy.getAsyncProxy(AsyncLogisticsService.class, LogisticsService.class),
                         proxy.getAsyncProxy(AsyncInventoryService.class, InventoryService.class),
                         transport,
-                        localServices.sessions.first.principal(),
-                        20,
-                        60_000L);
+                        sessions.first.principal(),
+                        maxCallsPerWindow,
+                        windowMillis);
                 return new LocalDemoRuntime(
                         localServices, server, client, boundAddress, initialChannelId, guardrail);
             } catch (RuntimeException e) {

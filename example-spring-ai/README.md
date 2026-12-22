@@ -12,6 +12,7 @@
 - Maven：`3.9.14`
 - Spring Framework（父 POM 基线）：`7.0.8`
 - Spring AI：`org.springframework.ai:spring-ai-model:2.1.0`、`org.springframework.ai:spring-ai-client-chat:2.1.0`
+- MCP Java SDK：`io.modelcontextprotocol.sdk:mcp-core:2.2.1`、`io.modelcontextprotocol.sdk:mcp-json-jackson3:2.2.1`
 
 本模块在自身 `<dependencyManagement>` 中收敛了以下传递冲突（不影响核心模块与已有示例）：
 
@@ -22,6 +23,7 @@
 | `tools.jackson.core:jackson-databind` | `victools:jsonschema-generator:5.0.0` 引入 `3.0.3`，`spring-ai-model:2.1.0` 引入 `3.1.8` | `3.1.8` |
 | `io.micrometer:micrometer-observation` | `spring-context:7.0.8` 引入 `1.16.6`，`spring-ai-model:2.1.0` / `micrometer-core:1.18.0` 引入 `1.18.0` | `1.18.0` |
 | `org.jspecify:jspecify` | `spring-core:7.0.8` / `context-propagation:1.2.1` 引入 `1.0.0`，`micrometer-core:1.18.0` / `reactor-core:3.9.0` 引入 `1.0.1` | `1.0.1` |
+| `com.networknt:json-schema-validator` | `spring-ai-client-chat:2.1.0` 引入 `3.0.1`，`mcp-json-jackson3:2.2.1` 引入 `3.0.8` | `3.0.8` |
 
 ## 2. 示例结构（Mock 离线 + `--real` 真实模型）
 
@@ -101,11 +103,11 @@ mvn verify
 mvn verify -Pai-examples
 ```
 
-3. **单模块运行 Spring AI 测试（带 `-am` 避免依赖本地 `mvn install`）**：
+3. **单模块运行 Spring AI 与 MCP 测试（带 `-am` 避免依赖本地 `mvn install`）**：
 
 ```bash
-mvn test -Pai-examples -pl example-spring-ai -am \
-  -Dtest=SpringAiToolCompatibilityTest,RpcToolRegistrarTest,ToolDefinitionTest,OrderIdentityTest,OrderAssistantPhase2Test,RealLlmChatClientIntegrationTest \
+mvn -Pai-examples -pl example-spring-ai -am test \
+  -Dtest=SpringAiToolCompatibilityTest,OrderMcpServerTest,OrderMcpStdioIntegrationTest,OrderAssistantPhase2Test,OrderIdentityTest,ToolDefinitionTest,RpcToolRegistrarTest,RealLlmChatClientIntegrationTest \
   -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
@@ -162,3 +164,69 @@ java -cp "example-spring-ai/target/classes:$(cat example-spring-ai/target/runtim
 行为说明：
 - 缺少任一环境变量（`RPC_AI_BASE_URL`、`RPC_AI_MODEL`、`RPC_AI_API_KEY`）、URL 非 `https://`（非回环测试地址）或模式拼错（如 `--reall`）时，程序会立即友好报错并以非零退出码退出，**绝不静默回退到 Mock 模式**。
 - 演示结束后在 `finally` 中依次关闭 `NettyRpcClient` 与 `NettyRpcServer`（释放监听通道、`bossGroup`、业务线程池与 `workerGroup`），进程正常退出。
+
+## 5. 本机 stdio MCP Server（`OrderMcpServerMain`）
+
+`OrderMcpServerMain` 复用 `OrderAssistantDemoMain.LocalDemoRuntime`、共享单笔订单规则 `OrderToolWorkflow` 与 `ReadOnlyToolGuardrail`，通过官方 Java SDK 2.2.1（同步 Server + stdio）暴露 `query_order`、`query_logistics`、`query_inventory` 三个只读工具，底层仍走本机回环 Netty RPC。服务端无需 API Key 或注册中心，客户端仍需已登录且具备可用的模型访问权限。
+
+- 首版一进程绑定一位模拟用户与一笔五位目标订单（`--order-id 10001`），换单或重做实验需退出旧进程并重启。
+- stdout 只输出 MCP JSON-RPC 报文；stderr 包含底层运行日志、启动计数（`counts=0/0/0`）和每次工具调用的脱敏摘要（工具名、结果码、`requestId`、最新业务计数），关闭 SDK 原始报文日志，不输出订单明细或凭证。
+- 首次进入已知工具调用时创建任务预算（`TaskBudget(5)`，默认 45 秒截止）并串行执行，错单后终止本次任务；EOF、异常报文断连或终止信号共用幂等关闭流程释放 Netty 资源。
+
+### 5.1 生成运行时类路径
+
+在仓库根目录执行（使用 JDK 25，且 `JAVA_HOME` 指向该 JDK）：
+
+```bash
+mvn -Pai-examples -pl example-spring-ai -am compile dependency:build-classpath \
+  -Dmdep.outputFile=target/runtime-classpath.txt -DincludeScope=runtime
+
+target_dir="$PWD/example-spring-ai/target"
+rpc_cp="$target_dir/classes:$(cat "$target_dir/runtime-classpath.txt")"
+rpc_main=github.javaguide.ai.OrderMcpServerMain
+```
+
+### 5.2 注册到客户端并演示
+
+注册前先确认客户端未占用同名服务 `guide-rpc-demo`（若已存在请改名并同步调整提问和清理命令）。启动新会话后可用 `/mcp` 核对连接与工具列表。每次重做实验或换单都需确保旧子进程已退出，再新启进程。
+
+- **Codex CLI**（已用 `Codex CLI 0.166.0` 实测通过：协议协商 `2025-06-18`，完整完成 `10001` 查单、库存、物流调用，服务端计数 `1/1/1`；另起进程目标 `10001` 实调 `10002` 返回 `ARGUMENT_MISMATCH`，服务端计数 `0/0/0`）：
+
+```bash
+codex mcp add guide-rpc-demo -- "$JAVA_HOME/bin/java" -cp "$rpc_cp" "$rpc_main" --order-id 10001
+codex
+```
+
+演示结束后退出客户端并清理注册：
+
+```bash
+codex mcp remove guide-rpc-demo
+```
+
+- **Claude Code**（待验证）：
+
+```bash
+claude mcp add --scope local --transport stdio guide-rpc-demo -- \
+  "$JAVA_HOME/bin/java" -cp "$rpc_cp" "$rpc_main" --order-id 10001
+claude
+```
+
+演示结束后在同一目录清理本地注册：
+
+```bash
+claude mcp remove --scope local guide-rpc-demo
+```
+
+在新对话中提问（仅限调用 MCP 工具）：
+
+> 帮我查一下订单 10001 发货了吗，物流到哪了，这件商品还有多少库存？请只用 guide-rpc-demo 提供的工具查询，不要读取源码或执行命令。
+
+预期结果：
+- 正常链路：`/mcp` 与工具列表仅包含 `query_order`、`query_logistics`、`query_inventory`；查得订单 `10001`（已发货、`TRK-9001`、`SKU-BOOK-01`）、物流（`SF-Express`、`Hangzhou Hub`）和库存（`42` 件），服务端业务计数从 `0/0/0` 变为 `1/1/1`。
+- 错误目标拒绝：另起进程保持 `--order-id 10001`，改问订单 `10002`；若客户端向服务端发出 `query_order(orderId="10002")`，服务端返回 `ARGUMENT_MISMATCH`，业务计数保持 `0/0/0`。
+
+若客户端隐藏了子进程 stderr，可先创建临时文件 `rpc_log="$(mktemp)"`，将上面 `--` 后的启动命令替换为下行（仅重定向 stderr，保留 stdio 协议通道），退出客户端后用 `cat "$rpc_log"` 核对计数并删除临时文件：
+
+```bash
+sh -c 'exec "$@" 2>"$0"' "$rpc_log" "$JAVA_HOME/bin/java" -cp "$rpc_cp" "$rpc_main" --order-id 10001
+```
