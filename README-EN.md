@@ -16,13 +16,13 @@ If you're going to use the  [guide-rpc-framework](https://github.com/Snailclimb/
 
 ##  Introduction
 
- [guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) is an RPC framework based on Netty, ZooKeeper, and pluggable serializers. Detailed code comments and a clear structure make it ideal for reading and learning.
+ [guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) is an RPC framework based on Netty, a configurable registry, and pluggable serializers. Detailed code comments and a clear structure make it ideal for reading and learning.
 
 ### 🚀 Project Features
 
 - **High-Performance Network Communication**: Based on Netty for high-performance network transmission
 - **Multiple Serialization Methods**: Supports Kryo, Protostuff, Hessian and other serialization frameworks
-- **Service Registration and Discovery**: Integrated with Zookeeper as registry center
+- **Service Registration and Discovery**: Choose ZooKeeper (default) or Nacos
 - **Load Balancing**: Includes random and consistent-hash implementations; service discovery uses consistent hashing by default
 - **Spring Integration**: Simplifies service registration and consumption through annotations
 - **Heartbeat Detection**: Supports heartbeat detection mechanism for both client and server
@@ -94,12 +94,12 @@ As a leader in the field of RPC framework [Dubbo](https://github.com/apache/dubb
 
 - **JDK**: 25+
 - **Maven**: 3.9+
-- **Zookeeper**: 3.9.5+ (as registry center)
+- **Registry** ZooKeeper 3.9.5 or Nacos 3.2.4
 - **IDE**: IntelliJ IDEA (recommended)
 
 ### Quick Start
 
-1. **Start Zookeeper**
+1. **Start ZooKeeper (default) or [use Nacos](README.md#1-选择一个注册中心)**
 
    Using Docker to download and run:
    ```bash
@@ -202,7 +202,7 @@ public interface HelloService {
 
 ### Running Steps
 
-1. **Start Zookeeper**
+1. **Start ZooKeeper (default) or [use Nacos](README.md#1-选择一个注册中心)**
    ```bash
    docker run -d --name zookeeper -p 2181:2181 zookeeper:3.9.5
    ```
@@ -229,9 +229,10 @@ public interface HelloService {
 
 ### Configuration
 
-- **Registry Center**: Configure with `rpc.zookeeper.address`; defaults to `127.0.0.1:2181`
+- Set `rpc.registry.type` to `zk` (default) or `nacos` on both sides and restart. ZooKeeper uses `rpc.zookeeper.address` (default `127.0.0.1:2181`).
+- Nacos uses `rpc.nacos.server-addr` (default `127.0.0.1:8848`). Allow gRPC access on port 9848 too. Optional settings are `rpc.nacos.namespace` (namespace ID), `rpc.nacos.username` and `rpc.nacos.password`.
 - **ZooKeeper Timeouts**: Configure with `rpc.zookeeper.connection-timeout-millis` and `rpc.zookeeper.session-timeout-millis`; defaults to `15000` ms and `60000` ms
-- **Server Address**: `rpc.server.bind-host` controls the local listening address (default `0.0.0.0`); `rpc.server.host` is the reachable address advertised through ZooKeeper and must not be a wildcard
+- **Server Address**: `rpc.server.bind-host` controls the local listening address (default `0.0.0.0`); `rpc.server.host` is the reachable address advertised through the registry and must not be a wildcard
 - **Service Identity**: Registry keys contain the interface name plus URL-safe Base64 encoded `group` and `version`, preventing field-boundary collisions and ZooKeeper path injection; providers and consumers in an existing deployment must be upgraded together
 - **Serialization**: Configure with `rpc.serialization`; supports `kryo`, `protostuff`, and `hessian`, default `hessian`
 - **Compression**: Configure with `rpc.compress`; currently supports `gzip`

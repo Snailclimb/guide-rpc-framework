@@ -22,4 +22,17 @@ public class ZkServiceRegistryImpl implements ServiceRegistry {
         CuratorFramework zkClient = CuratorUtils.getZkClient();
         CuratorUtils.createEphemeralNode(zkClient, servicePath);
     }
+
+    @Override
+    public void unregisterServices(InetSocketAddress address) {
+        CuratorFramework client = CuratorUtils.getExistingZkClient();
+        if (client != null) {
+            CuratorUtils.clearRegistry(client, address);
+        }
+    }
+
+    @Override
+    public void close() {
+        CuratorUtils.closeZkClient();
+    }
 }

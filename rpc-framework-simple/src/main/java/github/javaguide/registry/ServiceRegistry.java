@@ -20,4 +20,11 @@ public interface ServiceRegistry {
      */
     void registerService(String rpcServiceName, InetSocketAddress inetSocketAddress);
 
+    /** Withdraw all services published at this address, keeping discovery available. */
+    default void unregisterServices(InetSocketAddress address) {
+    }
+
+    /** Release the process-wide client shared by registration and discovery. */
+    default void close() {
+    }
 }

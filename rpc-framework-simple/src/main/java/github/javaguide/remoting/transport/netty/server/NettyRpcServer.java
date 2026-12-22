@@ -5,7 +5,7 @@ import github.javaguide.config.RpcServiceConfig;
 import github.javaguide.config.RpcServerAddressUtil;
 import github.javaguide.factory.SingletonFactory;
 import github.javaguide.provider.ServiceProvider;
-import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.remoting.handler.RpcRequestHandler;
 import github.javaguide.remoting.transport.netty.codec.RpcMessageCodec;
 import github.javaguide.remoting.transport.netty.codec.RpcMessageFrameDecoder;
@@ -40,7 +40,7 @@ public class NettyRpcServer {
     private final ServiceProvider serviceProvider;
 
     public NettyRpcServer() {
-        this(SingletonFactory.getInstance(ZkServiceProviderImpl.class));
+        this(SingletonFactory.getInstance(DefaultServiceProvider.class));
     }
 
     public NettyRpcServer(ServiceProvider serviceProvider) {

@@ -176,15 +176,19 @@ public final class CuratorUtils {
      */
     public static void closeZkClient() {
         synchronized (ZK_CLIENT_LOCK) {
-            for (CuratorCache watcher : SERVICE_WATCHER_MAP.values()) {
+            List<CuratorCache> watchers;
+            synchronized (CuratorUtils.class) {
+                watchers = List.copyOf(SERVICE_WATCHER_MAP.values());
+                SERVICE_WATCHER_MAP.clear();
+                SERVICE_ADDRESS_MAP.clear();
+            }
+            for (CuratorCache watcher : watchers) {
                 try {
                     watcher.close();
                 } catch (Exception e) {
                     log.warn("Failed to close ZooKeeper service watcher", e);
                 }
             }
-            SERVICE_WATCHER_MAP.clear();
-            SERVICE_ADDRESS_MAP.clear();
             REGISTERED_PATH_SET.clear();
             if (zkClient != null) {
                 zkClient.close();
@@ -210,22 +214,33 @@ public final class CuratorUtils {
         String servicePath = ZK_REGISTER_ROOT_PATH + "/" + rpcServiceName;
         CuratorCache curatorCache = CuratorCache.build(zkClient, servicePath);
         CuratorCacheListener curatorCacheListener = CuratorCacheListener.builder().forAll((type, oldData, data) -> {
+            List<String> addresses;
             try {
-                List<String> serviceAddresses = immutableCopy(
-                        zkClient.getChildren().forPath(servicePath));
-                SERVICE_ADDRESS_MAP.put(rpcServiceName, serviceAddresses);
+                addresses = immutableCopy(zkClient.getChildren().forPath(servicePath));
             } catch (KeeperException.NoNodeException e) {
-                SERVICE_ADDRESS_MAP.put(rpcServiceName, Collections.emptyList());
+                addresses = Collections.emptyList();
             } catch (Exception e) {
-                SERVICE_ADDRESS_MAP.remove(rpcServiceName);
-                log.error("Failed to refresh service addresses for path [{}]", servicePath, e);
+                synchronized (CuratorUtils.class) {
+                    if (SERVICE_WATCHER_MAP.get(rpcServiceName) == curatorCache) {
+                        SERVICE_ADDRESS_MAP.remove(rpcServiceName);
+                        log.error("Failed to refresh service addresses for path [{}]", servicePath, e);
+                    }
+                }
+                return;
+            }
+            // A callback already queued when close() ran must not overwrite a new client's data.
+            synchronized (CuratorUtils.class) {
+                if (SERVICE_WATCHER_MAP.get(rpcServiceName) == curatorCache) {
+                    SERVICE_ADDRESS_MAP.put(rpcServiceName, addresses);
+                }
             }
         }).build();
         curatorCache.listenable().addListener(curatorCacheListener);
+        SERVICE_WATCHER_MAP.put(rpcServiceName, curatorCache);
         try {
             curatorCache.start();
-            SERVICE_WATCHER_MAP.put(rpcServiceName, curatorCache);
         } catch (RuntimeException e) {
+            SERVICE_WATCHER_MAP.remove(rpcServiceName, curatorCache);
             curatorCache.close();
             throw e;
         }

@@ -22,6 +22,8 @@
         <jspecify.version>1.0.1</jspecify.version>
 
         <spring.version>7.0.8</spring.version>
+        <micrometer.version>1.16.6</micrometer.version>
+        <nacos.version>3.2.4</nacos.version>
         <curator.version>5.9.0</curator.version>
         <zookeeper.version>3.9.5</zookeeper.version>
         <!-- test -->
@@ -119,6 +121,19 @@
                 <groupId>io.protostuff</groupId>
                 <artifactId>protostuff-runtime</artifactId>
                 <version>${protostuff.version}</version>
+            </dependency>
+            <!-- Align the observation API used by Spring and the Nacos client. -->
+            <dependency>
+                <groupId>io.micrometer</groupId>
+                <artifactId>micrometer-bom</artifactId>
+                <version>${micrometer.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <dependency>
+                <groupId>com.alibaba.nacos</groupId>
+                <artifactId>nacos-client</artifactId>
+                <version>${nacos.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.apache.curator</groupId>

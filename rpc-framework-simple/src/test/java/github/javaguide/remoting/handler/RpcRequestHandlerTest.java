@@ -5,7 +5,7 @@ import github.javaguide.exception.RpcException;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.factory.SingletonFactory;
 import github.javaguide.provider.ServiceProvider;
-import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.remoting.dto.RpcRequest;
 import org.junit.jupiter.api.Test;
 
@@ -16,7 +16,7 @@ class RpcRequestHandlerTest {
 
     @Test
     void shouldInvokeMethodWithoutArguments() {
-        ServiceProvider serviceProvider = SingletonFactory.getInstance(ZkServiceProviderImpl.class);
+        ServiceProvider serviceProvider = SingletonFactory.getInstance(DefaultServiceProvider.class);
         NoArgumentService service = new NoArgumentServiceImpl();
         RpcServiceConfig serviceConfig = RpcServiceConfig.builder()
                 .service(service)
@@ -41,7 +41,7 @@ class RpcRequestHandlerTest {
 
     @Test
     void shouldRejectPublicImplementationMethodOutsideRpcInterface() {
-        ServiceProvider serviceProvider = SingletonFactory.getInstance(ZkServiceProviderImpl.class);
+        ServiceProvider serviceProvider = SingletonFactory.getInstance(DefaultServiceProvider.class);
         NoArgumentService service = new NoArgumentServiceImpl();
         RpcServiceConfig serviceConfig = RpcServiceConfig.builder()
                 .service(service)
@@ -66,7 +66,7 @@ class RpcRequestHandlerTest {
 
     @Test
     void shouldRejectStaticInterfaceMethod() {
-        ServiceProvider serviceProvider = SingletonFactory.getInstance(ZkServiceProviderImpl.class);
+        ServiceProvider serviceProvider = SingletonFactory.getInstance(DefaultServiceProvider.class);
         NoArgumentService service = new NoArgumentServiceImpl();
         RpcServiceConfig serviceConfig = RpcServiceConfig.builder()
                 .service(service)

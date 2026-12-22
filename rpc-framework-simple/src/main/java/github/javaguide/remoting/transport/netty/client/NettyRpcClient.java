@@ -2,9 +2,8 @@ package github.javaguide.remoting.transport.netty.client;
 
 import github.javaguide.config.RpcClientConfig;
 import github.javaguide.enums.RpcStatusCode;
-import github.javaguide.enums.ServiceDiscoveryEnum;
 import github.javaguide.exception.RpcException;
-import github.javaguide.extension.ExtensionLoader;
+import github.javaguide.registry.RegistryExtensions;
 import github.javaguide.registry.ServiceDiscovery;
 import github.javaguide.remoting.constants.RpcConstants;
 import github.javaguide.remoting.dto.RpcMessage;
@@ -71,8 +70,7 @@ public final class NettyRpcClient implements RpcRequestTransport, AutoCloseable 
     }
 
     public NettyRpcClient(RpcClientConfig clientConfig) {
-        this(clientConfig, ExtensionLoader.getExtensionLoader(ServiceDiscovery.class)
-                .getExtension(ServiceDiscoveryEnum.ZK.getName()));
+        this(clientConfig, RegistryExtensions.discovery());
     }
 
     NettyRpcClient(RpcClientConfig clientConfig, ServiceDiscovery serviceDiscovery) {

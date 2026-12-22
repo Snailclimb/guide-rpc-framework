@@ -1,6 +1,6 @@
 package github.javaguide.config;
 
-import github.javaguide.registry.zk.util.CuratorUtils;
+import github.javaguide.registry.RegistryExtensions;
 import github.javaguide.remoting.transport.netty.server.NettyRpcServer;
 import github.javaguide.utils.concurrent.threadpool.ThreadPoolFactoryUtil;
 import lombok.extern.slf4j.Slf4j;
@@ -35,14 +35,14 @@ public class CustomShutdownHook {
     private void shutdownResources() {
         clearRegistry();
         try {
-            CuratorUtils.closeZkClient();
+            RegistryExtensions.registry().close();
         } finally {
             ThreadPoolFactoryUtil.shutDownAllThreadPool();
         }
     }
 
     /**
-     * Removes services published by this server address without closing the shared ZooKeeper
+     * Removes services published by this server address without closing the shared registry
      * client. Server transports call this when they stop while the JVM is still running.
      */
     public void clearRegistry() {
@@ -55,11 +55,7 @@ public class CustomShutdownHook {
 
     public void clearRegistry(InetSocketAddress serverAddress) {
         try {
-            org.apache.curator.framework.CuratorFramework client =
-                    CuratorUtils.getExistingZkClient();
-            if (client != null) {
-                CuratorUtils.clearRegistry(client, serverAddress);
-            }
+            RegistryExtensions.registry().unregisterServices(serverAddress);
         } catch (RuntimeException e) {
             log.error("Failed to clear RPC registry during shutdown", e);
         }

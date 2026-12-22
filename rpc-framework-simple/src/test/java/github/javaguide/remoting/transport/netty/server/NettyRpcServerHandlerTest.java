@@ -7,7 +7,7 @@ import github.javaguide.exception.RpcServiceException;
 import github.javaguide.enums.SerializationTypeEnum;
 import github.javaguide.factory.SingletonFactory;
 import github.javaguide.provider.ServiceProvider;
-import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.remoting.constants.RpcConstants;
 import github.javaguide.remoting.dto.RpcMessage;
 import github.javaguide.remoting.dto.RpcRequest;
@@ -27,7 +27,7 @@ class NettyRpcServerHandlerTest {
 
     @BeforeAll
     static void registerService() {
-        ServiceProvider serviceProvider = SingletonFactory.getInstance(ZkServiceProviderImpl.class);
+        ServiceProvider serviceProvider = SingletonFactory.getInstance(DefaultServiceProvider.class);
         serviceProvider.addService(RpcServiceConfig.builder()
                 .service(new TeachingServiceImpl())
                 .group("")

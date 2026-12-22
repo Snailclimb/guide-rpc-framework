@@ -1,7 +1,7 @@
 package github.javaguide.spring;
 
 import github.javaguide.provider.ServiceProvider;
-import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.remoting.transport.netty.client.NettyRpcClient;
 import github.javaguide.remoting.transport.netty.server.NettyRpcServer;
 import org.springframework.context.annotation.Bean;
@@ -14,7 +14,7 @@ public class RpcConfiguration {
 
     @Bean
     public ServiceProvider rpcServiceProvider() {
-        return new ZkServiceProviderImpl();
+        return new DefaultServiceProvider();
     }
 
     @Bean

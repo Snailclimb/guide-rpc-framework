@@ -22,13 +22,13 @@
 
 ## 介绍
 
-[guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) 是一款基于 Netty、Zookeeper 和可插拔序列化组件实现的 RPC 框架。代码注释详细，结构清晰，非常适合阅读和学习。
+[guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) 是一款基于 Netty、可切换的注册中心和可插拔序列化组件实现的 RPC 框架。代码注释详细，结构清晰，非常适合阅读和学习。
 
 ### 🚀 项目特性
 
 - **高性能网络通信**：基于 Netty 实现高性能的网络传输
 - **多种序列化方式**：支持 Kryo、Protostuff、Hessian 等序列化框架
-- **服务注册与发现**：集成 Zookeeper 作为注册中心
+- **服务注册与发现**：默认使用 ZooKeeper，也可以切换到 Nacos
 - **负载均衡**：提供随机和一致性哈希实现，服务发现默认使用一致性哈希
 - **Spring 集成**：通过注解方式简化服务注册和消费
 - **心跳检测**：支持客户端和服务端的心跳检测机制
@@ -102,7 +102,8 @@ guide-rpc-framework/
 - [x] **增加服务版本号** ：建议使用两位数字版本，如：1.0，通常在接口不兼容时版本号才需要升级。为什么要增加服务版本号？为后续不兼容升级提供可能，比如服务接口增加方法，或服务模型增加字段，可向后兼容，删除方法或删除字段，将不兼容，枚举类型新增字段也不兼容，需通过变更版本号升级。
 - [x] **对 SPI 机制的运用**
 - [x] **增加客户端配置，避免序列化、压缩和超时参数硬编码**
-- [ ] **进一步支持注册中心、负载均衡和逐服务/逐方法配置**
+- [x] **支持按配置切换 ZooKeeper 和 Nacos 注册中心**
+- [ ] **进一步支持负载均衡和逐服务/逐方法配置**
 - [x] **客户端与服务端通信协议（数据包结构）重新设计** ，可以将原有的 `RpcRequest`和 `RpcRequest` 对象作为消息体，然后增加如下字段（可以参考：《Netty 入门实战小册》和 Dubbo 框架对这块的设计）：
   - **魔数** ： 通常是 4 个字节。这个魔数主要是为了筛选来到服务端的数据包，有了这个魔数之后，服务端首先取出前面四个字节进行比对，能够在第一时间识别出这个数据包并非是遵循自定义协议的，也就是无效数据包，为了安全考虑可以直接关闭连接以节省资源。
   - **序列化器编号** ：标识序列化的方式，比如是使用 Java 自带的序列化，还是 json、kryo 等序列化方式。
@@ -119,13 +120,13 @@ guide-rpc-framework/
 
 - **JDK**: 25+
 - **Maven**: 3.9+
-- **Zookeeper**: 3.9.5+
+- **注册中心** 任选 ZooKeeper 3.9.5 或 Nacos 3.2.4
 
 ### 快速开始
 
-#### 1. 启动 Zookeeper
+#### 1. 选择一个注册中心
 
-首先需要启动 Zookeeper 作为注册中心：
+默认使用 ZooKeeper，直接运行下面的命令即可。
 
 ```bash
 # 拉取 zookeeper 镜像
@@ -134,12 +135,34 @@ docker pull zookeeper:3.9.5
 docker run -d --name zookeeper -p 2181:2181 zookeeper:3.9.5
 ```
 
+如果选择 Nacos，可以用下面的命令启动本机实验环境。该示例关闭客户端鉴权，只绑定回环地址。测试结束后运行 `docker stop rpc-nacos`。
+
+```bash
+docker run --rm -d --name rpc-nacos -e MODE=standalone \
+  -e NACOS_AUTH_ENABLE=false \
+  -e NACOS_AUTH_TOKEN="$(openssl rand -base64 48)" \
+  -e NACOS_AUTH_IDENTITY_KEY=rpc \
+  -e NACOS_AUTH_IDENTITY_VALUE="$(openssl rand -hex 16)" \
+  -p 127.0.0.1:8848:8848 -p 127.0.0.1:9848:9848 \
+  nacos/nacos-server:v3.2.4
+```
+
+在提供端和消费端的 JVM 参数中都加上 `-Drpc.registry.type=nacos`，也可以修改两个示例模块的 `src/main/resources/rpc.properties`。每个进程只选择一种注册中心，改完重启两端。Netty 和 Socket 示例都适用。
+
 #### 2. 克隆项目并构建
 
 ```bash
 git clone https://github.com/Snailclimb/guide-rpc-framework.git
 cd guide-rpc-framework
 mvn clean install
+```
+
+默认测试无需启动外部服务。Nacos 就绪后，在项目根目录单独运行双实例订阅、注销与关闭测试。
+
+```bash
+mvn -pl rpc-framework-simple -am test -Dtest=NacosRegistryIT \
+  -Dsurefire.failIfNoSpecifiedTests=false -Drpc.registry.type=nacos \
+  -Drpc.nacos.server-addr=127.0.0.1:8848
 ```
 
 #### 3. 定义服务接口
@@ -255,7 +278,7 @@ public class NettyClientMain {
 
 ### 运行步骤
 
-1. **启动 Zookeeper**：确保 Zookeeper 在 `127.0.0.1:2181` 运行
+1. **启动注册中心**，确认两端选择了同一种实现并连接同一个环境
 2. **启动服务提供者**：运行 `NettyServerMain.main()` 方法
 3. **启动服务消费者**：运行 `NettyClientMain.main()` 方法
 
@@ -269,9 +292,10 @@ public class NettyClientMain {
 
 框架支持多种配置方式：
 
-- **注册中心**：通过 `rpc.zookeeper.address` 配置，默认地址为 `127.0.0.1:2181`
+- **注册中心** 用 `rpc.registry.type` 选择 `zk`（默认）或 `nacos`。ZooKeeper 的 `rpc.zookeeper.address` 默认是 `127.0.0.1:2181`。
+- **Nacos** 的 `rpc.nacos.server-addr` 默认是 `127.0.0.1:8848`，客户端还需能访问 gRPC 端口（默认 9848）。按需设置 `rpc.nacos.namespace`（命名空间 ID）、`rpc.nacos.username` 和 `rpc.nacos.password`，请勿提交真实凭据。使用默认服务分组，服务名为 `rpc-` 加上完整 RPC 服务键的无填充 URL-safe Base64 编码。
 - **Zookeeper 超时**：通过 `rpc.zookeeper.connection-timeout-millis` 和 `rpc.zookeeper.session-timeout-millis` 配置，默认分别为 `15000` ms 和 `60000` ms
-- **服务地址**：`rpc.server.bind-host` 控制本机监听地址（默认 `0.0.0.0`）；`rpc.server.host` 控制注册到 Zookeeper、供客户端连接的地址，不能配置为通配地址
+- **服务地址**：`rpc.server.bind-host` 控制本机监听地址（默认 `0.0.0.0`）；`rpc.server.host` 控制注册到注册中心、供客户端连接的地址，不能配置为通配地址
 - **服务标识**：注册键由接口名以及 URL-safe Base64 编码后的 `group`、`version` 组成，避免字段边界冲突和 Zookeeper 路径注入；升级已有部署时，提供端和消费端必须同时使用新版本
 - **序列化方式**：通过 `rpc.serialization` 配置，支持 `kryo`、`protostuff`、`hessian`，默认 `hessian`
 - **压缩方式**：通过 `rpc.compress` 配置，当前支持 `gzip`
@@ -280,7 +304,7 @@ public class NettyClientMain {
 - **传输协议**：支持 Netty（推荐）和 Socket
 - **负载均衡**：提供随机和一致性哈希实现，当前服务发现默认使用一致性哈希
 
-客户端和 Zookeeper 配置的同名 JVM 系统属性优先级高于 `rpc.properties`，例如：
+客户端和注册中心配置的同名 JVM 系统属性优先级高于 `rpc.properties`，例如：
 
 ```bash
 java -Drpc.request.timeout-millis=3000 -Drpc.serialization=kryo ...

@@ -76,6 +76,24 @@ class ZkServiceRegistryImplTest {
     }
 
     @Test
+    void shouldWithdrawOnlyThisServerAndKeepTheSharedClientOpen() throws Exception {
+        ServiceRegistry registry = new ZkServiceRegistryImpl();
+        InetSocketAddress local = new InetSocketAddress("127.0.0.1", 9666);
+        InetSocketAddress other = new InetSocketAddress("127.0.0.1", 9777);
+        String key = "withdraw-" + UUID.randomUUID();
+        registry.registerService(key, local);
+        registry.registerService(key, other);
+        CuratorFramework client = CuratorUtils.getZkClient();
+        assertEquals(2, CuratorUtils.getChildrenNodes(client, key).size());
+        registry.unregisterServices(local);
+        assertEventually(() -> CuratorUtils.getChildrenNodes(client, key)
+                .equals(java.util.List.of("127.0.0.1:9777")));
+        assertEquals(client, CuratorUtils.getExistingZkClient());
+        registry.close();
+        org.junit.jupiter.api.Assertions.assertNull(CuratorUtils.getExistingZkClient());
+    }
+
+    @Test
     void shouldRestoreEphemeralServiceNodeAfterSessionExpiration() throws Exception {
         ServiceRegistry registry = new ZkServiceRegistryImpl();
         InetSocketAddress address = new InetSocketAddress("127.0.0.1", 9444);

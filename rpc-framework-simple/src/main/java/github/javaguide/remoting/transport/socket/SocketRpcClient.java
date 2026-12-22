@@ -2,9 +2,8 @@ package github.javaguide.remoting.transport.socket;
 
 import github.javaguide.config.RpcClientConfig;
 import github.javaguide.enums.RpcStatusCode;
-import github.javaguide.enums.ServiceDiscoveryEnum;
 import github.javaguide.exception.RpcException;
-import github.javaguide.extension.ExtensionLoader;
+import github.javaguide.registry.RegistryExtensions;
 import github.javaguide.registry.ServiceDiscovery;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
@@ -51,8 +50,7 @@ public class SocketRpcClient implements RpcRequestTransport, AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public SocketRpcClient() {
-        this(ExtensionLoader.getExtensionLoader(ServiceDiscovery.class)
-                .getExtension(ServiceDiscoveryEnum.ZK.getName()), RpcClientConfig.load());
+        this(RegistryExtensions.discovery(), RpcClientConfig.load());
     }
 
     public SocketRpcClient(ServiceDiscovery serviceDiscovery) {

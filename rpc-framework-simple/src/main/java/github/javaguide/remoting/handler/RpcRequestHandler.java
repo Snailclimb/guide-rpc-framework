@@ -5,7 +5,7 @@ import github.javaguide.exception.RpcServiceException;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.factory.SingletonFactory;
 import github.javaguide.provider.ServiceProvider;
-import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.remoting.dto.RpcRequest;
 import lombok.extern.slf4j.Slf4j;
 
@@ -24,7 +24,7 @@ public class RpcRequestHandler {
     private final ServiceProvider serviceProvider;
 
     public RpcRequestHandler() {
-        this(SingletonFactory.getInstance(ZkServiceProviderImpl.class));
+        this(SingletonFactory.getInstance(DefaultServiceProvider.class));
     }
 
     public RpcRequestHandler(ServiceProvider serviceProvider) {
