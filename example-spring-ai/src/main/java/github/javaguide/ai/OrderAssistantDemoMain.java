@@ -5,6 +5,9 @@ import github.javaguide.ai.order.api.AsyncLogisticsService;
 import github.javaguide.ai.order.api.InventoryService;
 import github.javaguide.ai.order.api.LogisticsService;
 import github.javaguide.ai.order.api.OrderService;
+import github.javaguide.ai.order.llm.OpenAiCompatibleChatModel;
+import github.javaguide.ai.order.llm.RealLlmConfig;
+import github.javaguide.ai.order.llm.RealLlmException;
 import github.javaguide.ai.order.orchestrator.OrderQueryOrchestrator;
 import github.javaguide.ai.order.orchestrator.ScriptedOrderChatModel;
 import github.javaguide.ai.order.server.LocalOrderServices;
@@ -14,134 +17,281 @@ import github.javaguide.ai.order.tool.ReadOnlyToolGuardrail;
 import github.javaguide.config.RpcClientConfig;
 import github.javaguide.config.RpcServerExecutorConfig;
 import github.javaguide.config.RpcServiceConfig;
-import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.proxy.RpcClientProxy;
 import github.javaguide.remoting.transport.netty.client.NettyRpcClient;
 import github.javaguide.remoting.transport.netty.server.NettyRpcServer;
 import io.netty.channel.Channel;
 
+import java.io.PrintStream;
 import java.net.InetSocketAddress;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Self-contained local demo for Phase 2 (02 -> 07A -> 06):
- * starts Order/Logistics/Inventory RPC services on one loopback Netty server, connects over one
- * reused Netty {@link Channel}, and drives read-only Spring AI tools with a deterministic scripted
- * model.
+ * Self-contained local demo supporting two explicit modes:
+ * <ul>
+ *   <li>No arguments (default): offline Mock mode running 4 scripted scenarios with zero external
+ *       network calls and no API key required.</li>
+ *   <li>{@code --real [中文问题]}: runs a single real Q&amp;A against an OpenAI-compatible Chat
+ *       Completions endpoint configured via {@code RPC_AI_BASE_URL}, {@code RPC_AI_MODEL}, and
+ *       {@code RPC_AI_API_KEY}, backed by shared local loopback Netty RPC services and read-only
+ *       guardrails. Fails fast on invalid flags or missing config; never falls back to Mock.</li>
+ * </ul>
  */
 public final class OrderAssistantDemoMain {
+
+    public static final String DEFAULT_REAL_QUESTION = "订单 10001 发货了吗？还有库存吗？";
+
+    public static final String REAL_SYSTEM_PROMPT = """
+            你是订单只读查询助手，只能调用提供的三个只读工具回答用户问题：
+            1. 必须先调用 query_order 查询订单；
+            2. 若 query_order 失败或无权限，不要再调用物流或库存工具，直接如实告知失败原因；
+            3. 若订单未发货（trackingNo 为空），不要调用 query_logistics，仅按 skuId 调用 query_inventory，并在回复中明确说明订单尚未发货；
+            4. 若订单已发货，请使用 query_order 返回的 trackingNo 与 skuId 同时调用 query_logistics 和 query_inventory；
+            5. 最后仅依据工具返回的真实结果用简洁中文总结，严禁编造任何订单、物流或库存数据。
+            """;
+
+    private static final String USAGE =
+            "Usage: OrderAssistantDemoMain                (offline Mock demos)\n"
+                    + "   or: OrderAssistantDemoMain --real [中文问题] (real LLM mode; requires "
+                    + RealLlmConfig.ENV_BASE_URL + ", "
+                    + RealLlmConfig.ENV_MODEL + ", "
+                    + RealLlmConfig.ENV_API_KEY + ")";
 
     private OrderAssistantDemoMain() {
     }
 
     public static void main(String[] args) {
-        LocalOrderServices localServices = new LocalOrderServices();
-        NettyRpcServer server = new NettyRpcServer(
-                new ZkServiceProviderImpl(), RpcServerExecutorConfig.of(4, 4, 32));
-        localServices.registerAll(server);
-
-        NettyRpcClient client = null;
-        CountDownLatch releaseDemoTimeout = new CountDownLatch(1);
         try {
-            InetSocketAddress boundAddress = server.startLocal("127.0.0.1", 0);
-            Properties clientProps = new Properties();
-            clientProps.setProperty("rpc.request.timeout-millis", "5000");
-            client = new NettyRpcClient(RpcClientConfig.from(clientProps), req -> boundAddress);
+            run(args, System.getenv(), System.out);
+        } catch (IllegalArgumentException | RealLlmException | IllegalStateException e) {
+            System.err.println("Error: " + e.getMessage());
+            if (e instanceof IllegalArgumentException) {
+                System.err.println(USAGE);
+            }
+            System.exit(1);
+        }
+    }
 
-            Channel sharedChannel = client.getChannel(boundAddress);
-            String initialChannelId = sharedChannel.id().asShortText();
-            System.out.println("Connected to local NettyRpcServer " + boundAddress
-                    + ", channelId=" + initialChannelId);
+    public static void run(String[] args, Map<String, String> env, PrintStream out) {
+        CliOptions options = CliOptions.parse(args);
+        if (options.realMode()) {
+            RealLlmConfig config = RealLlmConfig.fromEnv(env);
+            runRealOnce(config, options.question(), out);
+        } else {
+            runMockDemos(out);
+        }
+    }
 
-            AuditingRpcTransport transport = new AuditingRpcTransport(client);
-            RpcClientProxy proxy = new RpcClientProxy(
-                    transport, RpcServiceConfig.builder().group("").version("").build());
+    static void runRealOnce(RealLlmConfig config, String question, PrintStream out) {
+        try (LocalDemoRuntime runtime = LocalDemoRuntime.start();
+             OpenAiCompatibleChatModel chatModel = new OpenAiCompatibleChatModel(
+                     config, runtime.guardrail.getRegisteredToolDefinitions())) {
+            out.println("Mode: REAL LLM (" + config + ")");
+            out.println("Connected to local NettyRpcServer " + runtime.boundAddress
+                    + ", channelId=" + runtime.initialChannelId);
+            out.println("Question: " + question);
 
-            OrderService orderService = proxy.getProxy(OrderService.class);
-            LogisticsService logisticsService = proxy.getProxy(LogisticsService.class);
-            InventoryService inventoryService = proxy.getProxy(InventoryService.class);
-            AsyncLogisticsService asyncLogistics = proxy.getAsyncProxy(
-                    AsyncLogisticsService.class, LogisticsService.class);
-            AsyncInventoryService asyncInventory = proxy.getAsyncProxy(
-                    AsyncInventoryService.class, InventoryService.class);
+            OrderQueryOrchestrator orchestrator = new OrderQueryOrchestrator(runtime.guardrail, 3000L);
+            OrderQueryOrchestrator.OrderAggregationResult result = orchestrator.execute(
+                    "real-qa-1", REAL_SYSTEM_PROMPT, question,
+                    chatModel, new ReadOnlyToolGuardrail.TaskBudget(5));
 
-            OrderQueryTools tools = new OrderQueryTools(orderService, logisticsService, inventoryService);
-            ReadOnlyToolGuardrail guardrail = new ReadOnlyToolGuardrail(
-                    tools.buildToolCallbacks(),
-                    asyncLogistics,
-                    asyncInventory,
-                    transport,
-                    LocalOrderServices.FIXED_PRINCIPAL,
-                    20,
-                    60_000L);
-            OrderQueryOrchestrator orchestrator = new OrderQueryOrchestrator(guardrail, 300L);
+            boolean unverifiedNoQuery = result.errors().stream()
+                    .anyMatch(e -> OrderQueryOrchestrator.ERROR_NO_TOOL_CALL_UNVERIFIED.equals(e.code()));
+            if (unverifiedNoQuery) {
+                out.println("\n=== 未核验提示（NO_TOOL_CALL_UNVERIFIED）：模型未调用 query_order，以下回答未经本地 RPC 核验 ===");
+            } else {
+                out.println("\n=== Real LLM Answer ===");
+            }
+            out.println(result.finalSummary());
+            out.println("\nStructured Result: " + result);
+            out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
+                    runtime.localServices.getOrderCallCount(),
+                    runtime.localServices.getLogisticsCallCount(),
+                    runtime.localServices.getInventoryCallCount());
+
+            String finalChannelId = runtime.currentChannelId();
+            out.println("Channel reused: " + runtime.initialChannelId.equals(finalChannelId)
+                    + " (channelId=" + finalChannelId + ")");
+
+            out.println("\n=== Redacted Audit Log ===");
+            runtime.guardrail.getAuditRecords().forEach(out::println);
+        }
+    }
+
+    static void runMockDemos(PrintStream out) {
+        CountDownLatch releaseDemoTimeout = new CountDownLatch(1);
+        try (LocalDemoRuntime runtime = LocalDemoRuntime.start()) {
+            out.println("Mode: MOCK (offline, no external network calls)");
+            out.println("Connected to local NettyRpcServer " + runtime.boundAddress
+                    + ", channelId=" + runtime.initialChannelId);
+
+            OrderQueryOrchestrator orchestrator = new OrderQueryOrchestrator(runtime.guardrail, 300L);
             ScriptedOrderChatModel model = new ScriptedOrderChatModel();
 
-            System.out.println("\n=== Demo 1: 正常订单 10001（同连接并行物流+库存） ===");
+            out.println("\n=== Demo 1: 正常订单 10001（同连接并行物流+库存） ===");
             OrderQueryOrchestrator.OrderAggregationResult normal = orchestrator.execute(
                     "demo-10001", "订单 10001 发货了吗？还有库存吗？",
                     model, new ReadOnlyToolGuardrail.TaskBudget(5));
-            System.out.println("Summary: " + normal.finalSummary());
-            System.out.println("Result: " + normal);
-            System.out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
-                    localServices.getOrderCallCount(),
-                    localServices.getLogisticsCallCount(),
-                    localServices.getInventoryCallCount());
+            out.println("Summary: " + normal.finalSummary());
+            out.println("Result: " + normal);
+            out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
+                    runtime.localServices.getOrderCallCount(),
+                    runtime.localServices.getLogisticsCallCount(),
+                    runtime.localServices.getInventoryCallCount());
 
-            localServices.resetCounters();
-            System.out.println("\n=== Demo 2: 未发货订单 10002（跳过物流，保留库存） ===");
+            runtime.localServices.resetCounters();
+            out.println("\n=== Demo 2: 未发货订单 10002（跳过物流，保留库存） ===");
             OrderQueryOrchestrator.OrderAggregationResult unshipped = orchestrator.execute(
                     "demo-10002", "订单 10002 发货了吗？还有库存吗？",
                     model, new ReadOnlyToolGuardrail.TaskBudget(5));
-            System.out.println("Summary: " + unshipped.finalSummary());
-            System.out.println("Result: " + unshipped);
-            System.out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
-                    localServices.getOrderCallCount(),
-                    localServices.getLogisticsCallCount(),
-                    localServices.getInventoryCallCount());
+            out.println("Summary: " + unshipped.finalSummary());
+            out.println("Result: " + unshipped);
+            out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
+                    runtime.localServices.getOrderCallCount(),
+                    runtime.localServices.getLogisticsCallCount(),
+                    runtime.localServices.getInventoryCallCount());
 
-            localServices.resetCounters();
-            System.out.println("\n=== Demo 3: 跨用户订单 20001（服务端拒绝越权） ===");
+            runtime.localServices.resetCounters();
+            out.println("\n=== Demo 3: 跨用户订单 20001（服务端拒绝越权） ===");
             OrderQueryOrchestrator.OrderAggregationResult crossUser = orchestrator.execute(
                     "demo-20001", "订单 20001 发货了吗？还有库存吗？",
                     model, new ReadOnlyToolGuardrail.TaskBudget(5));
-            System.out.println("Summary: " + crossUser.finalSummary());
-            System.out.println("Result: " + crossUser);
-            System.out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
-                    localServices.getOrderCallCount(),
-                    localServices.getLogisticsCallCount(),
-                    localServices.getInventoryCallCount());
+            out.println("Summary: " + crossUser.finalSummary());
+            out.println("Result: " + crossUser);
+            out.printf("Server calls: order=%d, logistics=%d, inventory=%d%n",
+                    runtime.localServices.getOrderCallCount(),
+                    runtime.localServices.getLogisticsCallCount(),
+                    runtime.localServices.getInventoryCallCount());
 
-            localServices.resetCounters();
-            localServices.setHooks(() -> {
+            runtime.localServices.resetCounters();
+            runtime.localServices.setHooks(() -> {
                 try {
                     releaseDemoTimeout.await(2, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
             }, null);
-            System.out.println("\n=== Demo 4: 物流分支超时（保留订单与库存，物流未知） ===");
+            out.println("\n=== Demo 4: 物流分支超时（保留订单与库存，物流未知） ===");
             OrderQueryOrchestrator.OrderAggregationResult timedOut = orchestrator.execute(
                     "demo-timeout", "订单 10001 发货了吗？还有库存吗？",
                     model, new ReadOnlyToolGuardrail.TaskBudget(5));
-            System.out.println("Summary: " + timedOut.finalSummary());
-            System.out.println("Result: " + timedOut);
+            out.println("Summary: " + timedOut.finalSummary());
+            out.println("Result: " + timedOut);
 
-            String finalChannelId = client.getChannel(boundAddress).id().asShortText();
-            System.out.println("\nChannel reused across all demos: "
-                    + initialChannelId.equals(finalChannelId) + " (channelId=" + finalChannelId + ")");
+            String finalChannelId = runtime.currentChannelId();
+            out.println("\nChannel reused across all demos: "
+                    + runtime.initialChannelId.equals(finalChannelId) + " (channelId=" + finalChannelId + ")");
 
-            System.out.println("\n=== Redacted Audit Log ===");
-            guardrail.getAuditRecords().forEach(System.out::println);
+            out.println("\n=== Redacted Audit Log ===");
+            runtime.guardrail.getAuditRecords().forEach(out::println);
         } finally {
             releaseDemoTimeout.countDown();
-            localServices.clearHooks();
-            if (client != null) {
-                client.close();
+        }
+    }
+
+    /** Shared local loopback Netty RPC server, client, proxies, tools, and guardrail runtime. */
+    private static final class LocalDemoRuntime implements AutoCloseable {
+        final LocalOrderServices localServices;
+        final NettyRpcServer server;
+        final NettyRpcClient client;
+        final InetSocketAddress boundAddress;
+        final String initialChannelId;
+        final ReadOnlyToolGuardrail guardrail;
+
+        private LocalDemoRuntime(LocalOrderServices localServices,
+                                 NettyRpcServer server,
+                                 NettyRpcClient client,
+                                 InetSocketAddress boundAddress,
+                                 String initialChannelId,
+                                 ReadOnlyToolGuardrail guardrail) {
+            this.localServices = localServices;
+            this.server = server;
+            this.client = client;
+            this.boundAddress = boundAddress;
+            this.initialChannelId = initialChannelId;
+            this.guardrail = guardrail;
+        }
+
+        static LocalDemoRuntime start() {
+            LocalOrderServices localServices = new LocalOrderServices();
+            NettyRpcServer server = new NettyRpcServer(
+                    new DefaultServiceProvider(), RpcServerExecutorConfig.of(4, 4, 32));
+            localServices.registerAll(server);
+            NettyRpcClient client = null;
+            try {
+                InetSocketAddress boundAddress = server.startLocal("127.0.0.1", 0);
+                Properties clientProps = new Properties();
+                clientProps.setProperty("rpc.request.timeout-millis", "5000");
+                client = new NettyRpcClient(RpcClientConfig.from(clientProps), req -> boundAddress);
+
+                Channel sharedChannel = client.getChannel(boundAddress);
+                String initialChannelId = sharedChannel.id().asShortText();
+
+                AuditingRpcTransport transport = new AuditingRpcTransport(client);
+                RpcClientProxy proxy = new RpcClientProxy(
+                        transport, RpcServiceConfig.builder().group("").version("").build());
+
+                OrderQueryTools tools = new OrderQueryTools(
+                        proxy.getProxy(OrderService.class),
+                        proxy.getProxy(LogisticsService.class),
+                        proxy.getProxy(InventoryService.class));
+                ReadOnlyToolGuardrail guardrail = new ReadOnlyToolGuardrail(
+                        tools.buildToolCallbacks(),
+                        proxy.getAsyncProxy(AsyncLogisticsService.class, LogisticsService.class),
+                        proxy.getAsyncProxy(AsyncInventoryService.class, InventoryService.class),
+                        transport,
+                        LocalOrderServices.FIXED_PRINCIPAL,
+                        20,
+                        60_000L);
+                return new LocalDemoRuntime(
+                        localServices, server, client, boundAddress, initialChannelId, guardrail);
+            } catch (RuntimeException e) {
+                if (client != null) {
+                    client.close();
+                }
+                server.close();
+                throw e;
             }
+        }
+
+        String currentChannelId() {
+            return client.getChannel(boundAddress).id().asShortText();
+        }
+
+        @Override
+        public void close() {
+            localServices.clearHooks();
+            client.close();
             server.close();
+        }
+    }
+
+    public record CliOptions(boolean realMode, String question) {
+        public static CliOptions parse(String[] args) {
+            if (args == null || args.length == 0) {
+                return new CliOptions(false, null);
+            }
+            if (!"--real".equals(args[0])) {
+                throw new IllegalArgumentException(
+                        "Unsupported CLI mode. Only no-arg Mock mode or '--real [question]' is supported.");
+            }
+            if (args.length == 1) {
+                return new CliOptions(true, DEFAULT_REAL_QUESTION);
+            }
+            if (args.length > 2) {
+                throw new IllegalArgumentException(
+                        "Too many arguments for --real mode. Wrap the question in quotes as a single argument.");
+            }
+            String question = args[1];
+            if (question == null || question.isBlank() || question.startsWith("-")) {
+                throw new IllegalArgumentException("Invalid question argument for --real mode.");
+            }
+            return new CliOptions(true, question.trim());
         }
     }
 }

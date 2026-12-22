@@ -5,6 +5,7 @@ import github.javaguide.ai.order.api.AsyncLogisticsService;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.exception.RpcException;
 import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.ai.tool.execution.ToolExecutionException;
 import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
@@ -106,6 +107,14 @@ public final class ReadOnlyToolGuardrail {
 
     public boolean isWhitelistedTool(String toolName) {
         return toolName != null && ALLOWED_TOOL_PARAM.containsKey(toolName);
+    }
+
+    /** Returns the registered Spring AI {@link ToolDefinition}s in deterministic name order. */
+    public List<ToolDefinition> getRegisteredToolDefinitions() {
+        return toolCallbacks.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .map(entry -> entry.getValue().getToolDefinition())
+                .toList();
     }
 
     /**

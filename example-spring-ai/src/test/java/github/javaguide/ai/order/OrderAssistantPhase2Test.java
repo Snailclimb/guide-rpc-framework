@@ -19,7 +19,7 @@ import github.javaguide.config.RpcServerExecutorConfig;
 import github.javaguide.config.RpcServiceConfig;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.exception.RpcRemoteException;
-import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.proxy.RpcClientProxy;
 import github.javaguide.remoting.transport.netty.client.NettyRpcClient;
 import github.javaguide.remoting.transport.netty.server.NettyRpcServer;
@@ -71,7 +71,7 @@ class OrderAssistantPhase2Test {
     void setUp() {
         localServices = new LocalOrderServices();
         server = new NettyRpcServer(
-                new ZkServiceProviderImpl(), RpcServerExecutorConfig.of(4, 4, 32));
+                new DefaultServiceProvider(), RpcServerExecutorConfig.of(4, 4, 32));
         localServices.registerAll(server);
         boundAddress = server.startLocal("127.0.0.1", 0);
 
@@ -371,6 +371,7 @@ class OrderAssistantPhase2Test {
         assertEquals("ORDER_UNSHIPPED", unshippedTry.errors().get(0).code());
 
         // 5a. Mismatch BEFORE valid + duplicate AFTER valid for BOTH logistics and inventory
+        //     (3 calls per turn, strictly within the real MAX_TOOL_CALLS_PER_TURN = 4 limit)
         localServices.resetCounters();
         ChatModel mismatchBeforeValidModel = prompt -> {
             long toolTurns = prompt.getInstructions().stream()
@@ -386,7 +387,10 @@ class OrderAssistantPhase2Test {
                         new AssistantMessage.ToolCall("c3", "function",
                                 OrderQueryTools.TOOL_QUERY_LOGISTICS, "{\"trackingNo\":\"TRK-9001\"}"),
                         new AssistantMessage.ToolCall("c4", "function",
-                                OrderQueryTools.TOOL_QUERY_LOGISTICS, "{\"trackingNo\":\"TRK-9001\"}"),
+                                OrderQueryTools.TOOL_QUERY_LOGISTICS, "{\"trackingNo\":\"TRK-9001\"}")));
+            }
+            if (toolTurns == 2) {
+                return toolResponse(List.of(
                         new AssistantMessage.ToolCall("c5", "function",
                                 OrderQueryTools.TOOL_QUERY_INVENTORY, "{\"skuId\":\"SKU-BOOK-02\"}"),
                         new AssistantMessage.ToolCall("c6", "function",
@@ -411,6 +415,20 @@ class OrderAssistantPhase2Test {
                 .filter(e -> "ARGUMENT_MISMATCH".equals(e.code())).count());
         assertEquals(2, mismatchBeforeRes.errors().stream()
                 .filter(e -> "DUPLICATE_TOOL_CALL".equals(e.code())).count());
+
+        // 5c. Per-turn tool call cap (> MAX_TOOL_CALLS_PER_TURN = 4) must fail explicitly with 0 RPC calls
+        localServices.resetCounters();
+        ChatModel exceedingPerTurnCapModel = prompt -> toolResponse(List.of(
+                new AssistantMessage.ToolCall("x1", "function", OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":\"10001\"}"),
+                new AssistantMessage.ToolCall("x2", "function", OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":\"10001\"}"),
+                new AssistantMessage.ToolCall("x3", "function", OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":\"10001\"}"),
+                new AssistantMessage.ToolCall("x4", "function", OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":\"10001\"}"),
+                new AssistantMessage.ToolCall("x5", "function", OrderQueryTools.TOOL_QUERY_ORDER, "{\"orderId\":\"10001\"}")));
+        assertThrows(IllegalStateException.class, () -> orchestrator.execute(
+                "task-ooo-5c", "test", exceedingPerTurnCapModel, new ReadOnlyToolGuardrail.TaskBudget(5)));
+        assertEquals(0, localServices.getOrderCallCount());
+        assertEquals(0, localServices.getLogisticsCallCount());
+        assertEquals(0, localServices.getInventoryCallCount());
 
         // 5b. Valid FIRST, then duplicate/mismatch in a subsequent turn for BOTH logistics and inventory
         localServices.resetCounters();

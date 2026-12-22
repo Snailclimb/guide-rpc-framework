@@ -5,13 +5,22 @@ import github.javaguide.ai.order.api.LogisticsDto;
 import github.javaguide.ai.order.api.OrderDto;
 import github.javaguide.ai.order.tool.OrderQueryTools;
 import github.javaguide.ai.order.tool.ReadOnlyToolGuardrail;
+import io.micrometer.observation.ObservationRegistry;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.ToolCallingAdvisor;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.model.tool.ToolCallingChatOptions;
+import org.springframework.ai.model.tool.ToolCallingManager;
+import org.springframework.ai.model.tool.ToolExecutionResult;
+import org.springframework.ai.tool.ToolCallback;
+import org.springframework.ai.tool.definition.ToolDefinition;
 import tools.jackson.databind.ObjectMapper;
 
 import java.util.ArrayList;
@@ -23,15 +32,16 @@ import java.util.concurrent.CompletableFuture;
 
 /**
  * Orchestrates single-tool (02), read-only guardrails (07A), and parallel multi-tool queries (06)
- * using a real Spring AI {@link ChatModel} loop.
+ * through Spring AI 2.1 {@link ChatClient} with automatic tool execution disabled.
  *
  * <p>Enforces workflow invariants independently of the model:
- * 1) Exactly one {@code query_order} must succeed before any downstream query is allowed;
- * 2) Downstream {@code query_logistics} is forbidden for unshipped orders and must match the
- *    order's {@code trackingNo};
- * 3) Downstream {@code query_inventory} must match the order's {@code skuId};
- * 4) Duplicate calls to any tool within the same task are rejected with zero new RPC calls and
- *    recorded in the redacted audit log.</p>
+ * 1) Passes registered {@code @Tool} {@link ToolCallback} definitions/schemas via {@link ChatClient}
+ *    while preventing {@link ToolCallingAdvisor} from auto-executing tools;
+ * 2) Caps tool calls per turn and total turns, failing explicitly on abnormal/empty model
+ *    responses or turn exhaustion (never faking success);
+ * 3) Requires exactly one successful {@code query_order} before any downstream query;
+ * 4) Rejects unshipped logistics, mismatched {@code trackingNo}/{@code skuId}, and duplicate tool
+ *    calls with zero new RPC calls and redacted audit records.</p>
  */
 public final class OrderQueryOrchestrator {
 
@@ -39,7 +49,24 @@ public final class OrderQueryOrchestrator {
     public static final String LOGISTICS_STATE_UNSHIPPED = "UNSHIPPED";
     public static final String LOGISTICS_STATE_UNKNOWN = "UNKNOWN";
 
-    private static final int MAX_TURNS = 4;
+    public static final int MAX_TURNS = 4;
+    public static final int MAX_TOOL_CALLS_PER_TURN = 4;
+    public static final String ERROR_NO_TOOL_CALL_UNVERIFIED = "NO_TOOL_CALL_UNVERIFIED";
+
+    private static final ToolCallingManager FORBIDDEN_AUTO_TOOL_MANAGER = new ToolCallingManager() {
+        @Override
+        public List<ToolDefinition> resolveToolDefinitions(ToolCallingChatOptions chatOptions) {
+            return chatOptions == null ? List.of() : chatOptions.getToolCallbacks().stream()
+                    .map(ToolCallback::getToolDefinition)
+                    .toList();
+        }
+
+        @Override
+        public ToolExecutionResult executeToolCalls(Prompt prompt, ChatResponse chatResponse) {
+            throw new UnsupportedOperationException(
+                    "Automatic tool execution is disabled; all tool calls must pass through OrderQueryOrchestrator");
+        }
+    };
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ReadOnlyToolGuardrail guardrail;
@@ -53,34 +80,86 @@ public final class OrderQueryOrchestrator {
         this.branchTimeoutMillis = branchTimeoutMillis;
     }
 
-    /** Executes the model + tool loop and returns an immutable aggregation snapshot. */
+    /** Executes the model + tool loop via Spring AI {@link ChatClient} without a system prompt. */
     public OrderAggregationResult execute(String taskId,
+                                          String userPrompt,
+                                          ChatModel chatModel,
+                                          ReadOnlyToolGuardrail.TaskBudget budget) {
+        return execute(taskId, null, userPrompt, chatModel, budget);
+    }
+
+    /** Executes the model + tool loop via Spring AI {@link ChatClient} with an optional system prompt. */
+    public OrderAggregationResult execute(String taskId,
+                                          String systemPrompt,
                                           String userPrompt,
                                           ChatModel chatModel,
                                           ReadOnlyToolGuardrail.TaskBudget budget) {
         Objects.requireNonNull(chatModel, "chatModel");
         Objects.requireNonNull(budget, "TaskBudget cannot be null");
 
+        ChatClient chatClient = buildGuardedChatClient(chatModel);
+
         List<Message> conversation = new ArrayList<>();
+        if (systemPrompt != null && !systemPrompt.isBlank()) {
+            conversation.add(new SystemMessage(systemPrompt));
+        }
         conversation.add(new UserMessage(userPrompt));
 
         WorkflowState state = new WorkflowState();
         Map<String, Object> data = new LinkedHashMap<>();
         List<String> missing = new ArrayList<>();
         List<ToolError> errors = new ArrayList<>();
-        String finalSummary = "";
 
         for (int turn = 0; turn < MAX_TURNS; turn++) {
-            ChatResponse response = chatModel.call(new Prompt(List.copyOf(conversation)));
+            ChatResponse response = chatClient.prompt()
+                    .messages(List.copyOf(conversation))
+                    .call()
+                    .chatResponse();
+
+            if (response == null || response.getResult() == null
+                    || response.getResult().getOutput() == null) {
+                throw new IllegalStateException("LLM returned an empty or null ChatResponse");
+            }
             AssistantMessage assistant = response.getResult().getOutput();
             conversation.add(assistant);
 
             if (!assistant.hasToolCalls()) {
-                finalSummary = assistant.getText() == null ? "" : assistant.getText();
-                break;
+                String finalSummary = assistant.getText();
+                if (finalSummary == null || finalSummary.isBlank()) {
+                    throw new IllegalStateException("LLM returned a blank final answer");
+                }
+                if (!state.orderAttempted && errors.isEmpty()) {
+                    guardrail.recordWorkflowRejection(
+                            taskId,
+                            OrderQueryTools.TOOL_QUERY_ORDER,
+                            ERROR_NO_TOOL_CALL_UNVERIFIED,
+                            "Model answered without invoking query_order; answer is unverified");
+                    errors.add(new ToolError(
+                            OrderQueryTools.TOOL_QUERY_ORDER,
+                            ERROR_NO_TOOL_CALL_UNVERIFIED,
+                            "模型未发起 query_order 查单，回答未经本地 RPC 核验"));
+                }
+                // Snapshot into unmodifiable collections so any late async response cannot mutate output.
+                return new OrderAggregationResult(
+                        Map.copyOf(data),
+                        List.copyOf(missing),
+                        List.copyOf(errors),
+                        finalSummary);
             }
 
             List<AssistantMessage.ToolCall> toolCalls = assistant.getToolCalls();
+            if (toolCalls.size() > MAX_TOOL_CALLS_PER_TURN) {
+                guardrail.recordWorkflowRejection(
+                        taskId,
+                        "turn_batch",
+                        "TOO_MANY_TOOL_CALLS_IN_TURN",
+                        "Model requested " + toolCalls.size()
+                                + " tool calls in one turn (limit=" + MAX_TOOL_CALLS_PER_TURN + ")");
+                throw new IllegalStateException(
+                        "Model requested too many tool calls in a single turn: "
+                                + toolCalls.size() + " (limit=" + MAX_TOOL_CALLS_PER_TURN + ")");
+            }
+
             List<ToolResponseMessage.ToolResponse> toolResponses =
                     dispatchTurn(taskId, budget, state, toolCalls, data, missing, errors);
 
@@ -89,12 +168,24 @@ public final class OrderQueryOrchestrator {
                     .build());
         }
 
-        // Snapshot into unmodifiable collections so any late async response cannot mutate output.
-        return new OrderAggregationResult(
-                Map.copyOf(data),
-                List.copyOf(missing),
-                List.copyOf(errors),
-                finalSummary);
+        throw new IllegalStateException(
+                "Orchestration exhausted maximum turns (" + MAX_TURNS + ") without a final answer");
+    }
+
+    /**
+     * Builds a Spring AI 2.1 {@link ChatClient} whose {@link ToolCallingAdvisor} never auto-executes
+     * tools, ensuring every tool call is validated and dispatched by this orchestrator.
+     */
+    static ChatClient buildGuardedChatClient(ChatModel chatModel) {
+        return ChatClient.builder(
+                        chatModel,
+                        ObservationRegistry.NOOP,
+                        null,
+                        null,
+                        ToolCallingAdvisor.builder()
+                                .toolCallingManager(FORBIDDEN_AUTO_TOOL_MANAGER)
+                                .toolExecutionEligibilityChecker(response -> false))
+                .build();
     }
 
     private List<ToolResponseMessage.ToolResponse> dispatchTurn(

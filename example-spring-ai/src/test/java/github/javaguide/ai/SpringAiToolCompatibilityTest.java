@@ -2,7 +2,7 @@ package github.javaguide.ai;
 
 import github.javaguide.config.RpcServerExecutorConfig;
 import github.javaguide.context.RpcContext;
-import github.javaguide.provider.impl.ZkServiceProviderImpl;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.remoting.transport.netty.server.NettyRpcServer;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.tool.ToolCallback;
@@ -68,7 +68,7 @@ class SpringAiToolCompatibilityTest {
     @Test
     void shouldCoexistWithNettyRpcServerOnSameClasspath() {
         try (NettyRpcServer server = new NettyRpcServer(
-                new ZkServiceProviderImpl(), RpcServerExecutorConfig.of(1, 1, 4))) {
+                new DefaultServiceProvider(), RpcServerExecutorConfig.of(1, 1, 4))) {
             assertNotNull(server.startLocal("127.0.0.1", 0));
         }
     }
