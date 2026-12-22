@@ -96,7 +96,7 @@ public class NettyRpcServer implements AutoCloseable {
         String host = RpcServerAddressUtil.getBindHost();
         RunningInstance startedInstance = null;
         try {
-            startedInstance = startInternal(host, PORT, true);
+            startedInstance = startInternal(new InetSocketAddress(host, PORT), true);
             startedInstance.serverChannel.closeFuture().sync();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -113,9 +113,9 @@ public class NettyRpcServer implements AutoCloseable {
      * service registry. Suitable for loopback integration tests and local in-JVM demos.
      */
     public InetSocketAddress startLocal(String host, int port) {
-        validateLoopbackHost(host);
+        InetAddress loopbackAddress = validateLoopbackHost(host);
         try {
-            return startInternal(host, port, false).boundAddress;
+            return startInternal(new InetSocketAddress(loopbackAddress, port), false).boundAddress;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while starting local RPC server", e);
@@ -136,11 +136,11 @@ public class NettyRpcServer implements AutoCloseable {
     /** Package-private entry point for testing registry-cleanup failure paths on loopback. */
     RunningInstance startForTest(String host, int port, boolean publishToRegistry)
             throws InterruptedException {
-        validateLoopbackHost(host);
-        return startInternal(host, port, publishToRegistry);
+        InetAddress loopbackAddress = validateLoopbackHost(host);
+        return startInternal(new InetSocketAddress(loopbackAddress, port), publishToRegistry);
     }
 
-    private RunningInstance startInternal(String host, int port, boolean publishToRegistry)
+    private RunningInstance startInternal(InetSocketAddress bindAddress, boolean publishToRegistry)
             throws InterruptedException {
         EventLoopGroup newBossGroup = null;
         EventLoopGroup newWorkerGroup = null;
@@ -179,7 +179,7 @@ public class NettyRpcServer implements AutoCloseable {
                             }
                         });
 
-                ChannelFuture f = b.bind(host, port).sync();
+                ChannelFuture f = b.bind(bindAddress).sync();
                 boundChannel = f.channel();
                 InetSocketAddress localAddress = (InetSocketAddress) boundChannel.localAddress();
                 if (publishToRegistry) {
@@ -284,7 +284,7 @@ public class NettyRpcServer implements AutoCloseable {
         }
     }
 
-    private static void validateLoopbackHost(String host) {
+    private static InetAddress validateLoopbackHost(String host) {
         if (host == null || host.isBlank()) {
             throw new IllegalArgumentException("startLocal requires a non-blank loopback host");
         }
@@ -294,6 +294,7 @@ public class NettyRpcServer implements AutoCloseable {
                 throw new IllegalArgumentException(
                         "startLocal only allows loopback addresses, but got: " + host);
             }
+            return address;
         } catch (UnknownHostException e) {
             throw new IllegalArgumentException(
                     "startLocal could not resolve loopback host: " + host, e);

@@ -9,7 +9,6 @@ import github.javaguide.provider.impl.ZkServiceProviderImpl;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
 import github.javaguide.remoting.transport.netty.client.NettyRpcClient;
-import github.javaguide.remoting.transport.netty.client.NettyRpcClientTestFactory;
 import io.netty.channel.Channel;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Test;
@@ -108,7 +107,7 @@ class NettySameConnectionConcurrencyTest {
             InetSocketAddress serverAddress = server.startLocal("127.0.0.1", 0);
             Properties props = new Properties();
             props.setProperty("rpc.request.timeout-millis", "5000");
-            client = NettyRpcClientTestFactory.create(RpcClientConfig.from(props), req -> serverAddress);
+            client = new NettyRpcClient(RpcClientConfig.from(props), req -> serverAddress);
 
             Channel singleChannel = client.getChannel(serverAddress);
             String channelId = singleChannel.id().asShortText();
@@ -232,7 +231,7 @@ class NettySameConnectionConcurrencyTest {
 
             Properties props = new Properties();
             props.setProperty("rpc.request.timeout-millis", "5000");
-            client = NettyRpcClientTestFactory.create(RpcClientConfig.from(props), req -> serverAddress);
+            client = new NettyRpcClient(RpcClientConfig.from(props), req -> serverAddress);
 
             // 1. Occupy the single worker thread
             CompletableFuture<RpcResponse<Object>> workerFuture =
@@ -313,7 +312,7 @@ class NettySameConnectionConcurrencyTest {
 
             Properties props = new Properties();
             props.setProperty("rpc.request.timeout-millis", "5000");
-            client = NettyRpcClientTestFactory.create(RpcClientConfig.from(props), req -> firstAddress);
+            client = new NettyRpcClient(RpcClientConfig.from(props), req -> firstAddress);
             RpcResponse<Object> resp1 = client.sendRpcRequest(request("dup-check-1", "fastB", "alive"))
                     .get(5, TimeUnit.SECONDS);
             assertEquals(RpcStatusCode.OK.getCode(), resp1.getCode());
@@ -330,7 +329,7 @@ class NettySameConnectionConcurrencyTest {
 
             // Second instance must still be alive and serving
             assertEquals(secondAddress, server.getBoundAddress());
-            client = NettyRpcClientTestFactory.create(RpcClientConfig.from(props), req -> secondAddress);
+            client = new NettyRpcClient(RpcClientConfig.from(props), req -> secondAddress);
             RpcResponse<Object> resp2 = client.sendRpcRequest(request("stale-close-2", "fastB", "still-up"))
                     .get(5, TimeUnit.SECONDS);
             assertEquals(RpcStatusCode.OK.getCode(), resp2.getCode());

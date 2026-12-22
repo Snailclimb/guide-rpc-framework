@@ -30,6 +30,7 @@ import io.netty.handler.timeout.IdleStateHandler;
 import lombok.extern.slf4j.Slf4j;
 
 import java.net.InetSocketAddress;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -73,9 +74,10 @@ public final class NettyRpcClient implements RpcRequestTransport, AutoCloseable 
         this(clientConfig, RegistryExtensions.discovery());
     }
 
-    NettyRpcClient(RpcClientConfig clientConfig, ServiceDiscovery serviceDiscovery) {
-        this.clientConfig = clientConfig;
-        this.serviceDiscovery = serviceDiscovery;
+    public NettyRpcClient(RpcClientConfig clientConfig, ServiceDiscovery serviceDiscovery) {
+        this.clientConfig = Objects.requireNonNull(clientConfig, "RpcClientConfig cannot be null");
+        this.serviceDiscovery = Objects.requireNonNull(
+                serviceDiscovery, "ServiceDiscovery cannot be null");
         this.unprocessedRequests = new UnprocessedRequests();
         this.channelProvider = new ChannelProvider();
         this.eventLoopGroup = new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());

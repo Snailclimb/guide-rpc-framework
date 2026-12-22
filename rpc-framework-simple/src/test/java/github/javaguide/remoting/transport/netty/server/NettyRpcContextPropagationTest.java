@@ -13,7 +13,6 @@ import github.javaguide.proxy.RpcClientProxy;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
 import github.javaguide.remoting.transport.netty.client.NettyRpcClient;
-import github.javaguide.remoting.transport.netty.client.NettyRpcClientTestFactory;
 import org.junit.jupiter.api.Test;
 
 import java.net.InetSocketAddress;
@@ -84,7 +83,7 @@ class NettyRpcContextPropagationTest {
             InetSocketAddress serverAddress = server.startLocal("127.0.0.1", 0);
             Properties props = new Properties();
             props.setProperty("rpc.request.timeout-millis", "5000");
-            client = NettyRpcClientTestFactory.create(RpcClientConfig.from(props), req -> serverAddress);
+            client = new NettyRpcClient(RpcClientConfig.from(props), req -> serverAddress);
 
             // 1. Success call with explicit requestId
             RpcResponse<Object> r1 = client.sendRpcRequest(request("ctx-req-1", "echoRequestId"))
