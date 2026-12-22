@@ -1,5 +1,6 @@
 package github.javaguide.remoting.transport.socket;
 
+import github.javaguide.context.RpcContext;
 import github.javaguide.factory.SingletonFactory;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
@@ -37,7 +38,7 @@ public class SocketRpcRequestHandlerRunnable implements Runnable {
             RpcRequest rpcRequest = (RpcRequest) objectInputStream.readObject();
             String requestId = rpcRequest == null ? null : rpcRequest.getRequestId();
             RpcResponse<Object> rpcResponse;
-            try {
+            try (RpcContext.Scope ignored = RpcContext.forServerRequest(requestId).attach()) {
                 Object result = rpcRequestHandler.handle(rpcRequest);
                 if (result instanceof CompletionStage<?> resultStage) {
                     result = resultStage.toCompletableFuture().join();

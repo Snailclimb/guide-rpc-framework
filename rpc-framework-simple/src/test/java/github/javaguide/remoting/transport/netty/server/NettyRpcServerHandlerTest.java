@@ -17,10 +17,17 @@ import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NettyRpcServerHandlerTest {
@@ -155,6 +162,57 @@ class NettyRpcServerHandlerTest {
         } finally {
             channel.finishAndReleaseAll();
             executorGroup.shutdownGracefully().syncUninterruptibly();
+        }
+    }
+
+    @Test
+    void shouldReturnResourceExhaustedAndKeepHeartbeatWorkingWhenBusinessExecutorRejects() {
+        AtomicBoolean executedOnCaller = new AtomicBoolean(false);
+        NettyRpcServerHandler handler = new NettyRpcServerHandler(command -> {
+            executedOnCaller.set(false);
+            throw new RejectedExecutionException("saturated");
+        });
+        EmbeddedChannel channel = new EmbeddedChannel(handler);
+        try {
+            channel.writeInbound(requestMessage("overloaded-req-1", "returnNull"));
+            RpcMessage rejectedMessage = channel.readOutbound();
+            RpcResponse<?> rejectedResponse = (RpcResponse<?>) rejectedMessage.getData();
+
+            assertEquals(RpcConstants.RESPONSE_TYPE, rejectedMessage.getMessageType());
+            assertEquals(42, rejectedMessage.getRequestId());
+            assertEquals("overloaded-req-1", rejectedResponse.getRequestId());
+            assertEquals(RpcStatusCode.RESOURCE_EXHAUSTED.getCode(), rejectedResponse.getCode());
+            assertFalse(executedOnCaller.get());
+            assertTrue(channel.isActive());
+
+            RpcMessage pingMessage = RpcMessage.builder()
+                    .requestId(99)
+                    .messageType(RpcConstants.HEARTBEAT_REQUEST_TYPE)
+                    .codec(SerializationTypeEnum.HESSIAN.getCode())
+                    .compress(CompressTypeEnum.GZIP.getCode())
+                    .data(RpcConstants.PING)
+                    .build();
+            channel.writeInbound(pingMessage);
+            RpcMessage pongMessage = channel.readOutbound();
+            assertEquals(RpcConstants.HEARTBEAT_RESPONSE_TYPE, pongMessage.getMessageType());
+            assertEquals(99, pongMessage.getRequestId());
+            assertEquals(RpcConstants.PONG, pongMessage.getData());
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void shouldRejectCallerRunsPolicyBusinessExecutor() {
+        ThreadPoolExecutor callerRunsPool = new ThreadPoolExecutor(
+                1, 1, 60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(1),
+                new ThreadPoolExecutor.CallerRunsPolicy());
+        try {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new NettyRpcServerHandler(callerRunsPool));
+        } finally {
+            callerRunsPool.shutdownNow();
         }
     }
 

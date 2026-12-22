@@ -54,6 +54,14 @@
         <module>example-server</module>
         <module>rpc-framework-common</module>
     </modules>
+    <profiles>
+        <profile>
+            <id>ai-examples</id>
+            <modules>
+                <module>example-spring-ai</module>
+            </modules>
+        </profile>
+    </profiles>
     <dependencyManagement>
         <dependencies>
             <dependency>

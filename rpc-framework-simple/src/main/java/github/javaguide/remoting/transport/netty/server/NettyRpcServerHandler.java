@@ -1,5 +1,6 @@
 package github.javaguide.remoting.transport.netty.server;
 
+import github.javaguide.context.RpcContext;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.remoting.constants.RpcConstants;
 import github.javaguide.remoting.dto.RpcMessage;
@@ -11,28 +12,29 @@ import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
-import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
-import io.netty.util.Attribute;
-import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
-import io.netty.util.concurrent.EventExecutor;
-import io.netty.util.concurrent.EventExecutorGroup;
-import io.netty.util.concurrent.ImmediateEventExecutor;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 
 /**
  * Customize the ChannelHandler of the server to process the data sent by the client.
- * <p>
- * 如果继承自 SimpleChannelInboundHandler 的话就不要考虑 ByteBuf 的释放，
- * {@link SimpleChannelInboundHandler} 内部的 channelRead 方法会替你释放 ByteBuf，
- * 避免可能导致的内存泄露问题。详见《Netty进阶之路 跟着案例学 Netty》
+ *
+ * <p>Heartbeats are answered directly on the Netty IO event loop so connection liveness stays
+ * responsive even when business threads are saturated. Each RPC request is submitted independently
+ * to the shared bounded business executor rather than pinned to a single per-channel thread.
+ * Therefore, independent requests on the same connection may execute concurrently and return out of
+ * order; callers that require strict ordering must chain requests or coordinate by a business key.
+ * When the business executor rejects a task, the IO thread immediately replies with
+ * {@link RpcStatusCode#RESOURCE_EXHAUSTED} carrying the original {@code requestId} and never runs
+ * business code on the IO thread.
  *
  * @author shuang.kou
  * @createTime 2020年05月25日 20:44:00
@@ -41,24 +43,28 @@ import java.util.concurrent.RejectedExecutionException;
 @ChannelHandler.Sharable
 public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
 
-    private static final AttributeKey<EventExecutor> SERVICE_EXECUTOR_KEY =
-            AttributeKey.valueOf(NettyRpcServerHandler.class, "serviceExecutor");
-
     private final RpcRequestHandler rpcRequestHandler;
-    private final EventExecutorGroup serviceExecutorGroup;
+    private final Executor businessExecutor;
 
     public NettyRpcServerHandler() {
-        this(ImmediateEventExecutor.INSTANCE);
+        this(Runnable::run, new RpcRequestHandler());
     }
 
-    NettyRpcServerHandler(EventExecutorGroup serviceExecutorGroup) {
-        this(serviceExecutorGroup, new RpcRequestHandler());
+    NettyRpcServerHandler(Executor businessExecutor) {
+        this(businessExecutor, new RpcRequestHandler());
     }
 
-    NettyRpcServerHandler(EventExecutorGroup serviceExecutorGroup, RpcRequestHandler rpcRequestHandler) {
-        this.rpcRequestHandler = rpcRequestHandler;
-        this.serviceExecutorGroup = Objects.requireNonNull(
-                serviceExecutorGroup, "Service executor group cannot be null");
+    NettyRpcServerHandler(Executor businessExecutor, RpcRequestHandler rpcRequestHandler) {
+        this.rpcRequestHandler = Objects.requireNonNull(
+                rpcRequestHandler, "RPC request handler cannot be null");
+        this.businessExecutor = Objects.requireNonNull(
+                businessExecutor, "Business executor cannot be null");
+        if (businessExecutor instanceof ThreadPoolExecutor threadPoolExecutor
+                && threadPoolExecutor.getRejectedExecutionHandler()
+                instanceof ThreadPoolExecutor.CallerRunsPolicy) {
+            throw new IllegalArgumentException(
+                    "CallerRunsPolicy is forbidden for NettyRpcServerHandler business executor");
+        }
     }
 
     @Override
@@ -96,7 +102,7 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
     private void dispatchRequest(ChannelHandlerContext ctx, RpcMessage responseMessage,
                                  RpcRequest rpcRequest) {
         try {
-            serviceExecutor(ctx).execute(() -> handleRequest(rpcRequest)
+            businessExecutor.execute(() -> handleRequest(rpcRequest)
                     .whenComplete((rpcResponse, throwable) -> {
                         RpcResponse<Object> response = throwable == null
                                 ? rpcResponse
@@ -106,39 +112,31 @@ public class NettyRpcServerHandler extends ChannelInboundHandlerAdapter {
                                 .addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
                     }));
         } catch (RejectedExecutionException e) {
-            log.warn("RPC service executor rejected request requestId={}",
+            log.warn("RPC server business executor rejected request requestId={}",
                     rpcRequest == null ? null : rpcRequest.getRequestId(), e);
             responseMessage.setData(RpcResponse.fail(
                     RpcStatusCode.RESOURCE_EXHAUSTED,
                     rpcRequest == null ? null : rpcRequest.getRequestId(),
-                    "RPC service executor is overloaded"));
+                    "RPC server business executor is overloaded"));
             ctx.writeAndFlush(responseMessage)
                     .addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
         }
     }
 
-    private EventExecutor serviceExecutor(ChannelHandlerContext ctx) {
-        Attribute<EventExecutor> attribute = ctx.channel().attr(SERVICE_EXECUTOR_KEY);
-        EventExecutor executor = attribute.get();
-        if (executor != null) {
-            return executor;
-        }
-        EventExecutor selected = serviceExecutorGroup.next();
-        EventExecutor existing = attribute.setIfAbsent(selected);
-        return existing == null ? selected : existing;
-    }
-
     private CompletionStage<RpcResponse<Object>> handleRequest(RpcRequest rpcRequest) {
         String requestId = rpcRequest == null ? null : rpcRequest.getRequestId();
-        try {
+        RpcContext requestContext = RpcContext.forServerRequest(requestId);
+        try (RpcContext.Scope ignored = requestContext.attach()) {
             Object result = rpcRequestHandler.handle(rpcRequest);
             if (result instanceof CompletionStage<?> resultStage) {
                 return resultStage.handle((value, throwable) -> {
-                    if (throwable != null) {
-                        return failureResponse(rpcRequest, throwable);
+                    try (RpcContext.Scope callbackScope = requestContext.attach()) {
+                        if (throwable != null) {
+                            return failureResponse(rpcRequest, throwable);
+                        }
+                        log.info("Completed asynchronous RPC request requestId={}", requestId);
+                        return RpcResponse.success(value, requestId);
                     }
-                    log.info("Completed asynchronous RPC request requestId={}", requestId);
-                    return RpcResponse.success(value, requestId);
                 });
             }
             log.info("Completed RPC request requestId={}", requestId);

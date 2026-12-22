@@ -21,7 +21,12 @@ public enum RpcConfigEnum {
     SERIALIZATION("rpc.serialization"),
     COMPRESS("rpc.compress"),
     CONNECT_TIMEOUT_MILLIS("rpc.connect.timeout-millis"),
-    REQUEST_TIMEOUT_MILLIS("rpc.request.timeout-millis");
+    REQUEST_TIMEOUT_MILLIS("rpc.request.timeout-millis"),
+    SERVER_EXECUTOR_CORE_POOL_SIZE("rpc.server.executor.core-pool-size"),
+    SERVER_EXECUTOR_MAX_POOL_SIZE("rpc.server.executor.max-pool-size"),
+    SERVER_EXECUTOR_QUEUE_CAPACITY("rpc.server.executor.queue-capacity"),
+    SERVER_EXECUTOR_KEEP_ALIVE_SECONDS("rpc.server.executor.keep-alive-seconds"),
+    SERVER_EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS("rpc.server.executor.shutdown-timeout-seconds");
 
     private final String propertyValue;
 

@@ -1,6 +1,7 @@
 package github.javaguide.proxy;
 
 import github.javaguide.config.RpcServiceConfig;
+import github.javaguide.context.RpcContext;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.exception.RpcException;
 import github.javaguide.exception.RpcRemoteException;
@@ -87,7 +88,11 @@ public class RpcClientProxy implements InvocationHandler {
         }
 
         RpcRequest rpcRequest = createRequest(method, args);
-        CompletableFuture<RpcResponse<Object>> responseFuture = sendRequest(rpcRequest);
+        RpcContext callContext = RpcContext.forClientCall(rpcRequest.getRequestId());
+        CompletableFuture<RpcResponse<Object>> responseFuture;
+        try (RpcContext.Scope ignored = callContext.attach()) {
+            responseFuture = sendRequest(rpcRequest);
+        }
         CompletableFuture<Object> resultFuture = adaptResponse(responseFuture, rpcRequest);
         if (isAsyncReturnType(method)) {
             return resultFuture;
