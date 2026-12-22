@@ -6,7 +6,6 @@ import github.javaguide.ai.order.api.AsyncLogisticsService;
 import github.javaguide.enums.RpcStatusCode;
 import github.javaguide.exception.RpcException;
 import org.springframework.ai.tool.ToolCallback;
-import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.ai.tool.execution.ToolExecutionException;
 import tools.jackson.core.StreamReadFeature;
@@ -17,14 +16,11 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
-import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -48,15 +44,6 @@ import java.util.regex.Pattern;
  * cannot supply arbitrary invocation targets.</p>
  */
 public final class ReadOnlyToolGuardrail {
-
-    private static final Set<String> ALLOWED_TOOLS = Set.of(
-            OrderQueryTools.TOOL_QUERY_ORDER, OrderQueryTools.TOOL_QUERY_LOGISTICS,
-            OrderQueryTools.TOOL_QUERY_INVENTORY);
-
-    private static final Set<String> FORBIDDEN_IDENTITY_PARAMS = Set.of(
-            "userid", "ownerid", "principal", "tenantid", "role", "accountid", "token", "authorization",
-            "credential", "sessionid"
-    );
 
     private static final Pattern SAFE_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,32}$");
     private static final int MAX_RAW_JSON_CHARS = 256;
@@ -100,8 +87,10 @@ public final class ReadOnlyToolGuardrail {
                                  int maxCallsPerWindow,
                                  long windowMillis,
                                  LongSupplier nanoTimeSource) {
+        Objects.requireNonNull(toolCallbacks, "toolCallbacks");
         Map<String, RegisteredTool> registered = new HashMap<>();
         toolCallbacks.forEach((name, callback) -> {
+            Objects.requireNonNull(callback, "ToolCallback cannot be null for " + name);
             ToolDefinition definition = callback.getToolDefinition();
             registered.put(name, new RegisteredTool(callback, definition, validateDefinition(name, definition)));
         });
@@ -120,7 +109,9 @@ public final class ReadOnlyToolGuardrail {
 
     // This demo only binds a single required string. Reject schema drift before exposing a tool.
     private String validateDefinition(String name, ToolDefinition definition) {
-        if (!ALLOWED_TOOLS.contains(name) || !name.equals(definition.name())) {
+        RpcToolRegistrar.ToolBinding binding = name == null ? null
+                : RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.get(name);
+        if (binding == null || definition == null || !name.equals(definition.name())) {
             throw new IllegalArgumentException("Unexpected read-only tool registration: " + name);
         }
         JsonNode schema = strictObjectMapper.readTree(definition.inputSchema());
@@ -134,15 +125,10 @@ public final class ReadOnlyToolGuardrail {
             throw new IllegalArgumentException("Expected one required property for " + name);
         }
         String parameter = properties.propertyNames().iterator().next();
-        boolean matchesMethod = Arrays.stream(OrderQueryTools.class.getDeclaredMethods())
-                .filter(method -> method.isAnnotationPresent(Tool.class))
-                .filter(method -> name.equals(method.getAnnotation(Tool.class).name()))
-                .anyMatch(method -> method.getParameterCount() == 1
-                        && method.getParameterTypes()[0] == String.class
-                        && parameter.equals(method.getParameters()[0].getName()));
-        if (!matchesMethod || !parameter.equals(required.get(0).asString(""))
+        if (!binding.parameterName().equals(parameter)
+                || !parameter.equals(required.get(0).asString(""))
                 || !"string".equals(properties.get(parameter).path("type").asString(""))
-                || FORBIDDEN_IDENTITY_PARAMS.contains(parameter.toLowerCase(Locale.ROOT))) {
+                || RpcToolRegistrar.isForbiddenIdentityParameter(parameter)) {
             throw new IllegalArgumentException("Tool schema does not match the query method: " + name);
         }
         return parameter;
@@ -189,7 +175,7 @@ public final class ReadOnlyToolGuardrail {
         }
 
         for (String fieldName : root.propertyNames()) {
-            if (FORBIDDEN_IDENTITY_PARAMS.contains(fieldName.toLowerCase(Locale.ROOT))) {
+            if (RpcToolRegistrar.isForbiddenIdentityParameter(fieldName)) {
                 return ParamValidation.fail("FORBIDDEN_IDENTITY_PARAM",
                         "Extra identity parameters are forbidden");
             }
@@ -387,7 +373,7 @@ public final class ReadOnlyToolGuardrail {
         if (toolName == null || toolName.isBlank()) {
             return "unknown:<empty>";
         }
-        if (ALLOWED_TOOLS.contains(toolName)) {
+        if (RpcToolRegistrar.ORDER_ASSISTANT_BINDINGS.containsKey(toolName)) {
             return toolName;
         }
         StringBuilder safe = new StringBuilder("unknown:");
