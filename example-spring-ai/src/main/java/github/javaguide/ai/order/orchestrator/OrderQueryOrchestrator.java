@@ -28,7 +28,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 
 /**
@@ -115,7 +114,8 @@ public final class OrderQueryOrchestrator {
         }
         conversation.add(new UserMessage(userPrompt));
 
-        WorkflowState state = new WorkflowState(question.orderId());
+        OrderToolWorkflow workflow = new OrderToolWorkflow(
+                guardrail, taskId, question.orderId(), budget, branchTimeoutMillis);
         Map<String, Object> data = new LinkedHashMap<>();
         List<String> missing = new ArrayList<>();
         List<ToolError> errors = new ArrayList<>();
@@ -142,7 +142,7 @@ public final class OrderQueryOrchestrator {
                 if (modelText == null || modelText.isBlank()) {
                     throw new IllegalStateException("LLM returned a blank final answer");
                 }
-                if (!state.orderAttempted && errors.isEmpty()) {
+                if (!workflow.hasAttemptedOrder() && errors.isEmpty()) {
                     guardrail.recordWorkflowRejection(
                             taskId,
                             OrderQueryTools.TOOL_QUERY_ORDER,
@@ -170,9 +170,9 @@ public final class OrderQueryOrchestrator {
             }
 
             List<ToolResponseMessage.ToolResponse> toolResponses =
-                    dispatchTurn(taskId, budget, state, toolCalls, data, missing, errors);
+                    dispatchTurn(budget, workflow, toolCalls, data, missing, errors);
 
-            if (state.orderMismatch) {
+            if (workflow.isOrderMismatch()) {
                 return result(data, missing, errors);
             }
 
@@ -218,17 +218,15 @@ public final class OrderQueryOrchestrator {
     }
 
     private List<ToolResponseMessage.ToolResponse> dispatchTurn(
-            String taskId,
             ReadOnlyToolGuardrail.TaskBudget budget,
-            WorkflowState state,
+            OrderToolWorkflow workflow,
             List<AssistantMessage.ToolCall> toolCalls,
             Map<String, Object> data,
             List<String> missing,
             List<ToolError> errors) {
 
         record PendingBranch(AssistantMessage.ToolCall call,
-                             boolean downstreamDispatched,
-                             CompletableFuture<ReadOnlyToolGuardrail.ToolOutcome> future) {
+                             OrderToolWorkflow.DispatchedCall dispatched) {
         }
 
         List<PendingBranch> pending = new ArrayList<>(toolCalls.size());
@@ -237,127 +235,24 @@ public final class OrderQueryOrchestrator {
             if (budget.deadline().expired()) {
                 break; // Still collect completed siblings before returning partial results.
             }
-            String toolName = call.name();
-
-            // Non-whitelisted tool names go straight to guardrail for UNAUTHORIZED_TOOL + sanitized audit.
-            if (!guardrail.isWhitelistedTool(toolName)) {
-                pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                        guardrail.invokeSync(taskId, budget, toolName, call.arguments()))));
-                continue;
-            }
-
-            // Phase 1 invariant: before a single order succeeds, only one query_order is permitted.
-            if (state.fetchedOrder == null) {
-                if (!OrderQueryTools.TOOL_QUERY_ORDER.equals(toolName)) {
-                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                            guardrail.recordWorkflowRejection(
-                                    taskId, toolName, "OUT_OF_ORDER_TOOL_CALL",
-                                    "Downstream query is not allowed before query_order succeeds"))));
-                    continue;
-                }
-                if (state.orderAttempted) {
-                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                            guardrail.recordWorkflowRejection(
-                                    taskId, toolName, "DUPLICATE_TOOL_CALL",
-                                    "Only one query_order call is allowed per task"))));
-                    continue;
-                }
-                state.orderAttempted = true;
-                var args = guardrail.validateArguments(toolName, call.arguments());
-                if (args.allowed() && !state.expectedOrderId.equals(args.paramValue())) {
-                    state.orderMismatch = true;
-                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                            guardrail.recordWorkflowRejection(taskId, toolName, "ARGUMENT_MISMATCH",
-                                    "模型提交的订单号与提问不一致，已停止查询。"))));
-                    break;
-                }
-                ReadOnlyToolGuardrail.ToolOutcome orderOutcome =
-                        guardrail.invokeSync(taskId, budget, toolName, call.arguments());
-                pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(orderOutcome)));
-                continue;
-            }
-
-            // Phase 2 invariants: order already succeeded; reject repeat query_order.
-            if (OrderQueryTools.TOOL_QUERY_ORDER.equals(toolName)) {
-                pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                        guardrail.recordWorkflowRejection(
-                                taskId, toolName, "DUPLICATE_TOOL_CALL",
-                                "Order has already been queried in this task"))));
-                continue;
-            }
-
-            // Validate downstream argument syntax before matching against fetchedOrder.
-            ReadOnlyToolGuardrail.ParamValidation paramValidation =
-                    guardrail.validateArguments(toolName, call.arguments());
-            if (!paramValidation.allowed()) {
-                pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                        guardrail.recordWorkflowRejection(
-                                taskId, toolName, paramValidation.code(), paramValidation.message()))));
-                continue;
-            }
-
-            if (OrderQueryTools.TOOL_QUERY_LOGISTICS.equals(toolName)) {
-                if (state.logisticsDispatched) {
-                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                            guardrail.recordWorkflowRejection(
-                                    taskId, toolName, "DUPLICATE_TOOL_CALL",
-                                    "Duplicate query_logistics call in the same task"))));
-                    continue;
-                }
-                String expectedTrackingNo = state.fetchedOrder.getTrackingNo();
-                if (expectedTrackingNo == null || expectedTrackingNo.isBlank()) {
-                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                            guardrail.recordWorkflowRejection(
-                                    taskId, toolName, "ORDER_UNSHIPPED",
-                                    "Order is unshipped; query_logistics is forbidden"))));
-                    continue;
-                }
-                if (!expectedTrackingNo.equals(paramValidation.paramValue())) {
-                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                            guardrail.recordWorkflowRejection(
-                                    taskId, toolName, "ARGUMENT_MISMATCH",
-                                    "trackingNo does not match the queried order"))));
-                    continue;
-                }
-                state.logisticsDispatched = true;
-                pending.add(new PendingBranch(call, true, guardrail.invokeAsyncDownstream(
-                        taskId, budget, toolName, call.arguments(), branchTimeoutMillis)));
-                continue;
-            }
-
-            if (OrderQueryTools.TOOL_QUERY_INVENTORY.equals(toolName)) {
-                if (state.inventoryDispatched) {
-                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                            guardrail.recordWorkflowRejection(
-                                    taskId, toolName, "DUPLICATE_TOOL_CALL",
-                                    "Duplicate query_inventory call in the same task"))));
-                    continue;
-                }
-                String expectedSkuId = state.fetchedOrder.getSkuId();
-                if (expectedSkuId == null || !expectedSkuId.equals(paramValidation.paramValue())) {
-                    pending.add(new PendingBranch(call, false, CompletableFuture.completedFuture(
-                            guardrail.recordWorkflowRejection(
-                                    taskId, toolName, "ARGUMENT_MISMATCH",
-                                    "skuId does not match the queried order"))));
-                    continue;
-                }
-                state.inventoryDispatched = true;
-                pending.add(new PendingBranch(call, true, guardrail.invokeAsyncDownstream(
-                        taskId, budget, toolName, call.arguments(), branchTimeoutMillis)));
+            OrderToolWorkflow.DispatchedCall dispatched = workflow.dispatch(call.name(), call.arguments());
+            pending.add(new PendingBranch(call, dispatched));
+            if (workflow.isOrderMismatch()) {
+                break;
             }
         }
 
         List<ToolResponseMessage.ToolResponse> responses = new ArrayList<>(pending.size());
         for (PendingBranch branch : pending) {
-            ReadOnlyToolGuardrail.ToolOutcome outcome = branch.future().join();
-            recordOutcome(state, branch.call().name(), branch.downstreamDispatched(),
+            ReadOnlyToolGuardrail.ToolOutcome outcome = branch.dispatched().future().join();
+            recordOutcome(workflow, branch.call().name(), branch.dispatched().downstreamDispatched(),
                     outcome, data, missing, errors);
             responses.add(toToolResponse(branch.call(), outcome));
         }
         return responses;
     }
 
-    private void recordOutcome(WorkflowState state,
+    private void recordOutcome(OrderToolWorkflow workflow,
                                String toolName,
                                boolean downstreamDispatched,
                                ReadOnlyToolGuardrail.ToolOutcome outcome,
@@ -382,8 +277,7 @@ public final class OrderQueryOrchestrator {
 
         switch (toolName) {
             case OrderQueryTools.TOOL_QUERY_ORDER -> {
-                OrderDto order = objectMapper.readValue(outcome.jsonPayload(), OrderDto.class);
-                state.fetchedOrder = order;
+                OrderDto order = workflow.confirmOrderIfSucceeded(toolName, outcome);
                 data.put("order", order);
                 if ("UNSHIPPED".equals(order.getStatus())) {
                     data.put("logisticsState", LOGISTICS_STATE_UNSHIPPED);
@@ -410,25 +304,8 @@ public final class OrderQueryOrchestrator {
     private ToolResponseMessage.ToolResponse toToolResponse(
             AssistantMessage.ToolCall call,
             ReadOnlyToolGuardrail.ToolOutcome outcome) {
-        String payload = outcome.success()
-                ? outcome.jsonPayload()
-                : objectMapper.writeValueAsString(Map.of(
-                        "error", outcome.code(),
-                        "message", outcome.message()));
+        String payload = OrderToolWorkflow.formatOutcomePayload(outcome);
         return new ToolResponseMessage.ToolResponse(call.id(), call.name(), payload);
-    }
-
-    private static final class WorkflowState {
-        final String expectedOrderId;
-        boolean orderMismatch;
-        boolean orderAttempted;
-        OrderDto fetchedOrder;
-        boolean logisticsDispatched;
-        boolean inventoryDispatched;
-
-        WorkflowState(String expectedOrderId) {
-            this.expectedOrderId = expectedOrderId;
-        }
     }
 
     public record ToolError(String toolName, String code, String message) {
