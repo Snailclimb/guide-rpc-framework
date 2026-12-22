@@ -1,41 +1,49 @@
 # guide-rpc-framework
 
-> [该 RPC 框架配套教程已经更新在我的星球，点击此链接了解详情。](https://javaguide.cn/zhuanlan/handwritten-rpc-framework.html)
+中文 | [English](./README-EN.md) · [配套教程](https://javaguide.cn/zhuanlan/handwritten-rpc-framework.html) · [GitHub](https://github.com/Snailclimb/guide-rpc-framework) · [Gitee](https://gitee.com/SnailClimb/guide-rpc-framework)
 
-<div align="center">
-  <p> 中文| <a href="./README-EN.md">English</a>
-  </p>
-  <p>
-    <a href="https://github.com/Snailclimb/guide-rpc-framework">Github</a> | <a href="https://gitee.com/SnailClimb/guide-rpc-framework ">Gitee</a>
-  </p>
-</div>
-
-## 前言
-
-虽说 RPC 的原理实际不难，但是，自己在实现的过程中自己也遇到了很多问题。[guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) 目前只实现了 RPC 框架最基本的功能，一些可优化点都在下面提到了，有兴趣的小伙伴可以自行完善。
-
-通过这个简易的轮子，你可以学到 RPC 的底层原理和原理以及各种 Java 编码实践的运用。
-
-你甚至可以把 [guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) 当做你的毕设/项目经验的选择，这是非常不错！对比其他求职者的项目经验都是各种系统，造轮子肯定是更加能赢得面试官的青睐。
-
-如果你要将 [guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) 当做你的毕设/项目经验的话，我希望你一定要搞懂，而不是直接复制粘贴我的思想。你可以 fork 我的项目，然后进行优化。如果你觉得的优化是有价值的话，你可以提交 PR 给我，我会尽快处理。
+**guide-rpc-framework** 是一个用 Java 和 Netty 从零实现的教学型 RPC 框架。从一行 `helloService.hello(...)` 开始，你可以跟着代码看客户端如何找到服务、发出请求，以及多个请求共用一条连接时，客户端如何把乱序返回的结果交给正确的调用方。
 
 ## 介绍
 
-[guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) 是一款基于 Netty、可切换的注册中心和可插拔序列化组件实现的 RPC 框架。代码注释详细，结构清晰，非常适合阅读和学习。
+可以从下面三个入口开始读代码。
+
+- **跑通一次远程调用**。跟着 [HelloService 示例](#快速开始) 启动服务端和客户端，观察 Spring 注解、动态代理和 ZooKeeper 或 Nacos 如何配合完成服务注册与发现。
+- **看懂同一连接上的并发请求**。在[并发测试](./rpc-framework-simple/src/test/java/github/javaguide/remoting/transport/netty/server/NettySameConnectionConcurrencyTest.java)中，让请求 A 等待，观察请求 B 如何先返回。再看[服务端调度与调用上下文](./rpc-framework-simple/CONCURRENCY_AND_CONTEXT.md)。
+- **用自然语言查询订单**。运行 [Spring AI 订单助手](#spring-ai-订单助手)，看一次提问如何触发订单、物流和库存三次 RPC 调用。默认使用 Mock 模型，无需 API Key 或外部注册中心。
+
+![Guide RPC Framework 整体架构](https://oss.javaguide.cn/github/javaguide/distributed-system/rpc/guide-rpc-framework-architecture.webp)
 
 ### 🚀 项目特性
 
-- **高性能网络通信**：基于 Netty 实现高性能的网络传输
-- **多种序列化方式**：支持 Kryo、Protostuff、Hessian 等序列化框架
-- **服务注册与发现**：默认使用 ZooKeeper，也可以切换到 Nacos
-- **负载均衡**：提供随机和一致性哈希实现，服务发现默认使用一致性哈希
-- **Spring 集成**：通过注解方式简化服务注册和消费
-- **心跳检测**：支持客户端和服务端的心跳检测机制
-- **同步与异步公开 API**：同步代理保持本地调用体验，异步镜像代理直接返回 `CompletableFuture<T>`
-- **服务分组和版本控制**：支持服务的分组和版本管理
-- **超时保护**：连接超时和请求超时均可配置，超时后自动清理待处理请求
-- **标准化错误模型**：使用稳定的 `RpcStatusCode`、requestId 和类型化异常区分业务、超时、取消、传输与协议失败
+- **网络与协议**。Netty 复用长连接，支持心跳检测、自定义协议、gzip 压缩，以及 Hessian、Kryo、Protostuff 序列化。
+- **服务治理**。通过 SPI 切换 ZooKeeper（默认）和 Nacos，通过分组和版本区分服务。提供随机和一致性哈希两种负载均衡实现，默认使用一致性哈希。
+- **代理与 Spring 集成**。用 `@RpcService` 发布服务，用 `@RpcReference` 注入同步代理。异步代理由 [`getAsyncProxy`](#同步异步调用与错误处理) 创建，其方法返回 `CompletableFuture<T>`。
+- **并发与过载保护**。服务端把每个请求交给有界业务线程池处理，同一连接上的请求可以乱序返回。线程池和队列都满时返回 `RESOURCE_EXHAUSTED`，心跳仍由 Netty I/O 线程处理。
+- **调用上下文与错误处理**。`RpcContext` 管理进程内的调用上下文。用 `requestId` 关联请求和响应，用 `RpcStatusCode` 和类型化异常区分超时、取消、传输及业务错误。
+
+### Spring AI 订单助手
+
+> 订单 10001 发货了吗？还有库存吗？
+
+助手先调用 `query_order`。订单已发货时，用返回的运单号和商品编号在同一条 Netty 连接上并行调用 `query_logistics` 和 `query_inventory` 查询物流和库存。未发货时跳过物流，查单被拒时停止后续查询。
+
+模型只能选择三个只读工具。[编排器](./example-spring-ai/src/main/java/github/javaguide/ai/order/orchestrator/OrderQueryOrchestrator.java)校验调用顺序和参数，服务端独立检查订单与运单归属。示例使用模拟业务数据，客户端和服务端通过本机回环地址进行真实 RPC 通信。
+
+**在项目根目录运行**（JDK 25+、Maven 3.9+，以下命令适用于 macOS 和 Linux）。
+
+```bash
+mvn -Pai-examples -pl example-spring-ai -am compile dependency:build-classpath \
+  -Dmdep.outputFile=target/runtime-classpath.txt -DincludeScope=runtime
+java -cp "example-spring-ai/target/classes:$(cat example-spring-ai/target/runtime-classpath.txt)" \
+  github.javaguide.ai.OrderAssistantDemoMain
+```
+
+默认运行四组 Mock 场景，分别演示正常发货、未发货、越权查询和物流超时。正常场景中，订单 `10001` 的运单号为 `TRK-9001`，库存为 42 件。物流超时时仍能看到库存，物流状态标为未知。
+
+要通过 OpenAI 兼容的 Chat Completions 接口接入真实模型（如百炼的 `qwen-plus`），按[示例说明](./example-spring-ai/README.md)配置 `RPC_AI_BASE_URL`、`RPC_AI_MODEL`、`RPC_AI_API_KEY`，在启动类名后加 `--real`。该模式会把问题、工具定义和模拟查询结果发送给模型服务商，可能产生费用。请勿输入敏感数据。
+
+默认构建 `mvn verify` 不包含 Spring AI。运行 `mvn verify -Pai-examples` 可同时验证核心框架和 AI 示例，两种构建都无需真实模型密钥。
 
 ### 📁 项目结构
 
@@ -46,73 +54,42 @@ guide-rpc-framework/
 ├── hello-service-api/        # 示例服务接口定义
 ├── example-server/           # 服务提供者示例
 ├── example-client/           # 服务消费者示例
+├── example-spring-ai/        # 可选的 Spring AI 订单助手（Mock / 真实模型）
 ├── docs/                     # 相关文档
 └── images/                   # 项目图片资源
 ```
 
-由于 Guide 哥自身精力和能力有限，如果大家觉得有需要改进和完善的地方的话，欢迎 fork 本项目，然后 clone 到本地，在本地修改后提交 PR 给我，我会在第一时间 Review 你的代码。
-
-**我们先从一个基本的 RPC 框架设计思路说起！**
-
 ### 一个基本的 RPC 框架设计思路
 
-> **注意** ：我们这里说的 RPC 框架指的是：可以让客户端直接调用服务端方法就像调用本地方法一样简单的框架，比如我前面介绍的 Dubbo、Motan、gRPC 这些。 如果需要和 HTTP 协议打交道，解析和封装 HTTP 请求和响应。这类框架并不能算是“RPC 框架”，比如 Feign。
+![服务注册、发现和远程调用](./images/rpc-architure.png)
 
-一个最简单的 RPC 框架使用示意图如下图所示,这也是 [guide-rpc-framework](https://github.com/Snailclimb/guide-rpc-framework) 目前的架构 ：
+1. **服务注册**。服务端启动时，按接口名、分组和版本生成服务标识，将服务地址注册到 ZooKeeper 或 Nacos。
+2. **服务发现与负载均衡**。调用 `helloService.hello(...)` 时，[`RpcClientProxy`](./rpc-framework-simple/src/main/java/github/javaguide/proxy/RpcClientProxy.java) 把方法名和参数封装成请求。客户端查找可用实例，通过负载均衡选出一个地址，直接向服务端发送请求。
+3. **网络传输与调度**。客户端序列化请求并按自定义协议编码。服务端解码后，[`NettyRpcServerHandler`](./rpc-framework-simple/src/main/java/github/javaguide/remoting/transport/netty/server/NettyRpcServerHandler.java) 把请求交给业务线程池，工作线程找到对应的服务实现并调用它。
+4. **响应关联**。客户端根据 `requestId` 找到对应的 `CompletableFuture` 并填入结果。即使请求 B 比请求 A 先返回，两个调用方也能各自拿到正确的结果。
 
-![](./images/rpc-architure.png)
+![RPC 客户端、注册中心和服务端的内部组件](./images/rpc-architure-detail.png)
 
-服务提供端 Server 向注册中心注册服务，服务消费者 Client 通过注册中心拿到服务相关信息，然后再通过网络请求服务提供端 Server。
+还可以对照 [Apache Dubbo](https://github.com/apache/dubbo) 的架构图，看看服务提供者和消费者怎样与注册中心交互。
 
-作为 RPC 框架领域的佼佼者[Dubbo](https://github.com/apache/dubbo)的架构如下图所示,和我们上面画的大体也是差不多的。
-
-<img src="./images/dubbo-architure.jpg" style="zoom:80%;" />
-
-**一般情况下， RPC 框架不仅要提供服务发现功能，还要提供负载均衡、容错等功能，这样的 RPC 框架才算真正合格的。**
-
-**简单说一下设计一个最基本的 RPC 框架的思路：**
-
-![](./images/rpc-architure-detail.png)
-
-1. **注册中心** ：注册中心首先是要有的，推荐使用 Zookeeper。注册中心负责服务地址的注册与查找，相当于目录服务。服务端启动的时候将服务名称及其对应的地址(ip+port)注册到注册中心，服务消费端根据服务名称找到对应的服务地址。有了服务地址之后，服务消费端就可以通过网络请求服务端了。
-2. **网络传输** ：既然要调用远程的方法就要发请求，请求中至少要包含你调用的类名、方法名以及相关参数吧！推荐基于 NIO 的 Netty 框架。
-3. **序列化** ：既然涉及到网络传输就一定涉及到序列化，你不可能直接使用 JDK 自带的序列化吧！JDK 自带的序列化效率低并且有安全漏洞。 所以，你还要考虑使用哪种序列化协议，比较常用的有 hession2、kryo、protostuff。
-4. **动态代理** ： 另外，动态代理也是需要的。因为 RPC 的主要目的就是让我们调用远程方法像调用本地方法一样简单，使用动态代理可以屏蔽远程方法调用的细节比如网络传输。也就是说当你调用远程方法的时候，实际会通过代理对象来传输网络请求，不然的话，怎么可能直接就调用到远程方法呢？
-5. **负载均衡** ：负载均衡也是需要的。为啥？举个例子我们的系统中的某个服务的访问量特别大，我们将这个服务部署在了多台服务器上，当客户端发起请求的时候，多台服务器都可以处理这个请求。那么，如何正确选择处理该请求的服务器就很关键。假如，你就要一台服务器来处理该服务的请求，那该服务部署在多台服务器的意义就不复存在了。负载均衡就是为了避免单个服务器响应同一请求，容易造成服务器宕机、崩溃等问题，我们从负载均衡的这四个字就能明显感受到它的意义。
-6. ......
+![Apache Dubbo 架构](./images/dubbo-architure.jpg)
 
 ### 项目基本情况和可优化点
 
-为了循序渐进，最初的是时候，我是基于传统的 **BIO** 的方式 **Socket** 进行网络传输，然后利用 **JDK 自带的序列化机制** 来实现这个 RPC 框架的。后面，我对原始版本进行了优化，已完成的优化点和可以完成的优化点我都列在了下面 👇。
+项目最初使用阻塞式 Socket 和 JDK 序列化。仓库保留了 Socket 示例，方便和 Netty 实现对照。下面记录了已经完成的改进，以及可以继续动手的方向。
 
-**为什么要把可优化点列出来？** 主要是想给哪些希望优化这个 RPC 框架的小伙伴一点思路。欢迎大家 fork 本仓库，然后自己进行优化。
-
-- [x] **使用 Netty（基于 NIO）替代 BIO 实现网络传输；**
-- [x] **使用开源的序列化机制 Kryo（也可以用其它的）替代 JDK 自带的序列化机制；**
-- [x] **使用 Zookeeper 管理相关服务地址信息**
-- [x] Netty 重用 Channel 避免重复连接服务端
-- [x] 使用 `CompletableFuture` 包装接收客户端返回结果（之前的实现是通过 `AttributeMap` 绑定到 Channel 上实现的） 详见：[使用 CompletableFuture 实现真正的异步 RPC 调用](./docs/使用CompletableFuture优化接受服务提供端返回结果.md)
-- [x] **提供真正的异步公开 API，并保留兼容的同步代理**
-- [x] **建立标准状态码和类型化异常模型，隐藏未知服务端异常细节**
-- [x] **增加 Netty 心跳机制** : 保证客户端和服务端的连接不被断掉，避免重连。
-- [x] **客户端调用远程服务的时候进行负载均衡** ：调用服务的时候，从很多服务地址中根据相应的负载均衡算法选取一个服务地址。ps：目前实现了随机负载均衡算法与一致性哈希算法。
-- [x] **处理一个接口有多个类实现的情况** ：对服务分组，发布服务的时候增加一个 group 参数即可。
-- [x] **集成 Spring 通过注解注册服务**
-- [x] **集成 Spring 通过注解进行服务消费** 。参考： [PR#10](https://github.com/Snailclimb/guide-rpc-framework/pull/10)
-- [x] **增加服务版本号** ：建议使用两位数字版本，如：1.0，通常在接口不兼容时版本号才需要升级。为什么要增加服务版本号？为后续不兼容升级提供可能，比如服务接口增加方法，或服务模型增加字段，可向后兼容，删除方法或删除字段，将不兼容，枚举类型新增字段也不兼容，需通过变更版本号升级。
-- [x] **对 SPI 机制的运用**
-- [x] **增加客户端配置，避免序列化、压缩和超时参数硬编码**
-- [x] **支持按配置切换 ZooKeeper 和 Nacos 注册中心**
-- [ ] **进一步支持负载均衡和逐服务/逐方法配置**
-- [x] **客户端与服务端通信协议（数据包结构）重新设计** ，可以将原有的 `RpcRequest`和 `RpcRequest` 对象作为消息体，然后增加如下字段（可以参考：《Netty 入门实战小册》和 Dubbo 框架对这块的设计）：
-  - **魔数** ： 通常是 4 个字节。这个魔数主要是为了筛选来到服务端的数据包，有了这个魔数之后，服务端首先取出前面四个字节进行比对，能够在第一时间识别出这个数据包并非是遵循自定义协议的，也就是无效数据包，为了安全考虑可以直接关闭连接以节省资源。
-  - **序列化器编号** ：标识序列化的方式，比如是使用 Java 自带的序列化，还是 json、kryo 等序列化方式。
-  - **消息体长度** ： 运行时计算出来。
-  - ......
-- [x] **为配置、协议编解码、代理、异常响应和注册发现补充自动化测试**
-- [ ] **继续补充并发请求、断连重试、非法帧和端到端故障测试**
-- [ ] **服务监控中心（类似 dubbo admin）**
-- [x] **设置 gzip 压缩**
+- [x] 用 Netty 实现自定义协议、长连接复用、心跳检测和 gzip 压缩
+- [x] 通过 SPI 扩展序列化方式、注册中心和负载均衡策略
+- [x] 支持 ZooKeeper 和 Nacos，按服务分组和版本区分多个实现
+- [x] 集成 Spring，通过注解注册和[消费服务](https://github.com/Snailclimb/guide-rpc-framework/pull/10)
+- [x] 通过 [`CompletableFuture` 实现异步 RPC 调用](./docs/使用CompletableFuture优化接受服务提供端返回结果.md)，保留同步代理
+- [x] 支持客户端配置序列化、压缩和超时参数，用标准状态码和类型化异常报告失败
+- [x] 为配置、协议编解码、代理、异常响应和注册发现补充自动化测试
+- [x] 验证同连接并发、线程池过载恢复和请求上下文隔离
+- [x] 用 Spring AI 只读工具调用 RPC 服务，支持离线 Mock 和真实模型
+- [ ] 支持按服务或方法配置负载均衡策略
+- [ ] 补充断连重试、非法帧和端到端故障测试
+- [ ] 实现服务监控中心
 
 ## 运行项目
 
@@ -120,7 +97,7 @@ guide-rpc-framework/
 
 - **JDK**: 25+
 - **Maven**: 3.9+
-- **注册中心** 任选 ZooKeeper 3.9.5 或 Nacos 3.2.4
+- **注册中心** 运行下方 HelloService 示例时，任选 ZooKeeper 3.9.5 或 Nacos 3.2.4。单独运行测试或订单助手时无需启动。
 
 ### 快速开始
 
@@ -131,7 +108,7 @@ guide-rpc-framework/
 ```bash
 # 拉取 zookeeper 镜像
 docker pull zookeeper:3.9.5
-# 使用 Docker 启动 Zookeeper
+# 使用 Docker 启动 ZooKeeper
 docker run -d --name zookeeper -p 2181:2181 zookeeper:3.9.5
 ```
 
@@ -294,9 +271,9 @@ public class NettyClientMain {
 
 - **注册中心** 用 `rpc.registry.type` 选择 `zk`（默认）或 `nacos`。ZooKeeper 的 `rpc.zookeeper.address` 默认是 `127.0.0.1:2181`。
 - **Nacos** 的 `rpc.nacos.server-addr` 默认是 `127.0.0.1:8848`，客户端还需能访问 gRPC 端口（默认 9848）。按需设置 `rpc.nacos.namespace`（命名空间 ID）、`rpc.nacos.username` 和 `rpc.nacos.password`，请勿提交真实凭据。使用默认服务分组，服务名为 `rpc-` 加上完整 RPC 服务键的无填充 URL-safe Base64 编码。
-- **Zookeeper 超时**：通过 `rpc.zookeeper.connection-timeout-millis` 和 `rpc.zookeeper.session-timeout-millis` 配置，默认分别为 `15000` ms 和 `60000` ms
+- **ZooKeeper 超时**：通过 `rpc.zookeeper.connection-timeout-millis` 和 `rpc.zookeeper.session-timeout-millis` 配置，默认分别为 `15000` ms 和 `60000` ms
 - **服务地址**：`rpc.server.bind-host` 控制本机监听地址（默认 `0.0.0.0`）；`rpc.server.host` 控制注册到注册中心、供客户端连接的地址，不能配置为通配地址
-- **服务标识**：注册键由接口名以及 URL-safe Base64 编码后的 `group`、`version` 组成，避免字段边界冲突和 Zookeeper 路径注入；升级已有部署时，提供端和消费端必须同时使用新版本
+- **服务标识**：注册键由接口名以及 URL-safe Base64 编码后的 `group`、`version` 组成，避免字段边界冲突和 ZooKeeper 路径注入；升级已有部署时，提供端和消费端必须同时使用新版本
 - **序列化方式**：通过 `rpc.serialization` 配置，支持 `kryo`、`protostuff`、`hessian`，默认 `hessian`
 - **压缩方式**：通过 `rpc.compress` 配置，当前支持 `gzip`
 - **连接超时**：通过 `rpc.connect.timeout-millis` 配置，默认 `5000` ms
@@ -304,7 +281,9 @@ public class NettyClientMain {
 - **传输协议**：支持 Netty（推荐）和 Socket
 - **负载均衡**：提供随机和一致性哈希实现，当前服务发现默认使用一致性哈希
 
-客户端和注册中心配置的同名 JVM 系统属性优先级高于 `rpc.properties`，例如：
+服务端业务线程池的线程数、队列容量和关闭超时可通过 [`rpc.server.executor.*`](./rpc-framework-simple/CONCURRENCY_AND_CONTEXT.md) 配置。`RpcContext` 中的身份和预算只在当前 JVM 内有效，跨线程传递需要显式包装任务。
+
+客户端、注册中心和业务线程池的同名 JVM 系统属性优先级高于 `rpc.properties`。下面的例子配置了请求超时和序列化方式。
 
 ```bash
 java -Drpc.request.timeout-millis=3000 -Drpc.serialization=kryo ...
@@ -358,7 +337,7 @@ try (NettyRpcClient transport = new NettyRpcClient()) {
 **Java** ：
 
 1. 动态代理机制；
-2. 序列化机制以及各种序列化框架的对比，比如 hession2、kryo、protostuff。
+2. 序列化机制以及各种序列化框架的对比，比如 Hessian、kryo、protostuff。
 3. 线程池的使用；
 4. `CompletableFuture` 的使用
 5. ......
@@ -370,7 +349,7 @@ try (NettyRpcClient transport = new NettyRpcClient()) {
 3. Netty 粘包拆包
 4. Netty 长连接和心跳机制
 
-**Zookeeper** :
+**ZooKeeper** :
 
 1. 基本概念；
 2. 数据结构；
