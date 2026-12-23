@@ -21,7 +21,7 @@
         <guava.version>33.7.2-jre</guava.version>
         <jspecify.version>1.0.1</jspecify.version>
 
-        <spring.version>7.0.8</spring.version>
+        <spring.version>7.0.9</spring.version>
         <micrometer.version>1.16.6</micrometer.version>
         <nacos.version>3.2.4</nacos.version>
         <curator.version>5.9.0</curator.version>
