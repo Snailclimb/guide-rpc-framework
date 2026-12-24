@@ -74,7 +74,7 @@ mvn -Pai-examples -pl example-spring-ai -am -Dtest=OrderIdentityTest -Dsurefire.
 
 ### 回答依据与整次问答的截止时间
 
-模型提出工具调用，返回非空的最终文本后对话结束。程序用 [OrderSummary](./src/main/java/github/javaguide/ai/order/orchestrator/OrderSummary.java) 从本次任务实际取得的订单、物流和库存生成 `finalSummary`。CLI 和结构化结果都不展示模型原文。即使模型把 42 件写成 24 件，用户看到的也是库存服务返回的 42 件。没有取得库存时提示无法确认，物流超时也不会改变订单的发货状态。没有查单就直接回答时保留 `NO_TOOL_CALL_UNVERIFIED`，越权查单保留 `PERMISSION_DENIED`。
+模型提出工具调用，返回非空的最终文本后对话结束。程序用 [OrderSummary](./src/main/java/github/javaguide/ai/order/orchestrator/OrderSummary.java) 从本次任务实际取得的订单、物流和库存生成 `finalSummary`。CLI 和结构化结果都不展示模型原文。即使模型把 42 件写成 24 件，用户看到的也是库存服务返回的 42 件。没有查库存，就不在答复中提库存。只有库存查询分支失败、`missing` 含 `inventory` 时才提示无法确认库存。物流查询超时会保留发货状态和运单号，提示物流状态未知。整次问答超时另有提示。没有查单就直接回答时保留 `NO_TOOL_CALL_UNVERIFIED`，越权查单保留 `PERMISSION_DENIED`。
 
 每次提问都创建一个 `TaskBudget`。`new ReadOnlyToolGuardrail.TaskBudget(5)` 默认允许 5 次工具调用，从预算创建起共 45 秒。需要缩短等待时可传入第二个参数，例如 `Duration.ofSeconds(15)`。这个时间不包含启动和关闭本机 Netty 服务的开销。
 
@@ -147,14 +147,28 @@ export RPC_AI_MODEL="qwen-plus"
 export RPC_AI_API_KEY="请替换为您的百炼 API Key"
 ```
 
-默认问题（查询订单 `10001` 物流与库存）：
+默认问题是“订单 10001 发货了吗？还有库存吗？”。查单能确认发货状态，查库存能确认余量，无需查询物流。
 
 ```bash
 java -cp "example-spring-ai/target/classes:$(cat example-spring-ai/target/runtime-classpath.txt)" \
   github.javaguide.ai.OrderAssistantDemoMain --real
 ```
 
-自定义中文问题（可选第二个参数，如查询未发货 `10002` 或越权 `20001`）：
+换个问法，再看终端里的 `Server calls`。下面按订单、物流、库存列出预期调用次数。
+
+| 问题 | 预期调用次数 |
+| --- | --- |
+| 订单 10001 发货了吗？ | `1/0/0` |
+| 订单 10001 的运单号是多少？ | `1/0/0` |
+| 订单 10001 到哪儿了？ | `1/1/0` |
+| 订单 10001 的书想再买一本，还有货吗？ | `1/0/1` |
+| 订单 10001 到哪儿了？同款还有货吗？ | `1/1/1` |
+
+运单号 `TRK-9001` 来自订单服务。只有查询包裹的最新位置才需要物流服务。
+
+模型可能多查或漏查。对照问题核对服务端计数和 `data`，仅凭 `missing=[]` 无法判断是否答全。`RealLlmChatClientIntegrationTest` 用预设的 HTTP 响应验证工具调用和答复，无法测出外部模型的选择准确率。
+
+在 `--real` 后传入问题，还可以试试未发货的 `10002` 或无权查询的 `20001`。
 
 ```bash
 java -cp "example-spring-ai/target/classes:$(cat example-spring-ai/target/runtime-classpath.txt)" \

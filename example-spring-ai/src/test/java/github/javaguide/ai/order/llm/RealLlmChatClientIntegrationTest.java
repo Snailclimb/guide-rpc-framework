@@ -23,6 +23,8 @@ import io.netty.channel.Channel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -116,6 +118,52 @@ class RealLlmChatClientIntegrationTest {
         checkMultiTurnAnswer("订单 10001 已发货（运单 TRK-9001，SF-Express，Hangzhou Hub），商品 SKU-BOOK-01 库存 42 件。");
     }
 
+    // Script the model's choice. Only the HTTP exchange, RPC dispatch and summary are under test.
+    @ParameterizedTest
+    @CsvSource({
+            "订单 10001 发货了吗？,                 0, 0",
+            "订单 10001 的运单号是多少？,           0, 0",
+            "订单 10001 到哪儿了？,                 1, 0",
+            "订单 10001 的书想再买一本，还有货吗？, 0, 1"
+    })
+    void shouldReportOnlyQueriedBranches(String question, int logistics, int inventory) throws Exception {
+        AtomicInteger turns = new AtomicInteger();
+        String baseUrl = startLoopbackHttpServer((exchange, body) -> {
+            int turn = turns.incrementAndGet();
+            if (turn == 1) {
+                writeJson(exchange, 200, toolCallsResponseJson("tool_calls", List.of(
+                        Map.of("id", "order", "type", "function", "function",
+                                Map.of("name", "query_order", "arguments", "{\"orderId\":\"10001\"}")))));
+            } else if (turn == 2 && (logistics == 1 || inventory == 1)) {
+                var function = logistics == 1
+                        ? Map.of("name", "query_logistics", "arguments", "{\"trackingNo\":\"TRK-9001\"}")
+                        : Map.of("name", "query_inventory", "arguments", "{\"skuId\":\"SKU-BOOK-01\"}");
+                writeJson(exchange, 200, toolCallsResponseJson("tool_calls", List.of(
+                        Map.of("id", "detail", "type", "function", "function", function))));
+            } else {
+                writeJson(exchange, 200, contentResponseJson("stop", "包裹已签收，库存 24 件。"));
+            }
+        });
+        var config = new RealLlmConfig(baseUrl, "qwen-plus", TEST_API_KEY, Duration.ofSeconds(3), Duration.ofSeconds(5));
+        try (var model = new OpenAiCompatibleChatModel(config, guardrail.getRegisteredToolDefinitions())) {
+            var result = new OrderQueryOrchestrator(guardrail, 3000).execute(
+                    "real-selective", OrderAssistantDemoMain.REAL_SYSTEM_PROMPT, question, model,
+                    new ReadOnlyToolGuardrail.TaskBudget(5));
+            assertEquals(1, localServices.getOrderCallCount());
+            assertEquals(logistics, localServices.getLogisticsCallCount());
+            assertEquals(inventory, localServices.getInventoryCallCount());
+            assertTrue(result.errors().isEmpty());
+            assertTrue(result.missing().isEmpty());
+            String summary = result.finalSummary();
+            assertTrue(summary.contains("已发货"));
+            assertEquals(logistics == 1, summary.contains("Hangzhou Hub"));
+            assertTrue(summary.contains("运单号 TRK-9001"), "The order already contains its tracking number");
+            assertEquals(inventory == 1, summary.contains("库存 42 件"));
+            assertFalse(summary.contains("未知") || summary.contains("无法确认"));
+            assertFalse(summary.contains("已签收") || summary.contains("24 件"));
+        }
+    }
+
     @Test
     void wrongStockInModelTextMustNeverReachTheAnswer() throws Exception {
         checkMultiTurnAnswer("订单 10001 尚未发货，库存 24 件。");
@@ -176,7 +224,7 @@ class RealLlmChatClientIntegrationTest {
             result = orchestrator.execute(
                     "real-10001",
                     OrderAssistantDemoMain.REAL_SYSTEM_PROMPT,
-                    "订单 10001 发货了吗？还有库存吗？",
+                    "订单 10001 到哪儿了？同款还有货吗？",
                     chatModel,
                     new ReadOnlyToolGuardrail.TaskBudget(5));
         }
@@ -635,8 +683,10 @@ class RealLlmChatClientIntegrationTest {
         assertEquals(4, mockOutput.lines().filter(line -> line.startsWith("Server calls:")).count());
 
         // Explicit --real mode runs end-to-end against loopback HTTP server
+        List<JsonNode> sentMessages = new CopyOnWriteArrayList<>();
         String loopbackBaseUrl = startLoopbackHttpServer((exchange, body) -> {
             JsonNode req = objectMapper.readTree(body);
+            sentMessages.add(req.get("messages"));
             boolean hasToolResp = false;
             for (JsonNode m : req.get("messages")) {
                 if ("tool".equals(m.get("role").asString())) {
@@ -663,10 +713,15 @@ class RealLlmChatClientIntegrationTest {
                         RealLlmConfig.ENV_API_KEY, TEST_API_KEY),
                 realOut);
         String realOutput = realBuf.toString(StandardCharsets.UTF_8);
+        JsonNode firstTurn = sentMessages.getFirst();
+        assertEquals("system", firstTurn.get(0).get("role").asString());
+        assertEquals(OrderAssistantDemoMain.REAL_SYSTEM_PROMPT, firstTurn.get(0).get("content").asString());
+        assertEquals("订单 10002 发货了吗？", firstTurn.get(1).get("content").asString());
+        assertTrue(realOutput.contains("Server calls: order=1, logistics=0, inventory=0"));
         assertTrue(realOutput.contains("Mode: REAL LLM"));
         assertTrue(realOutput.contains("订单助手答复"));
         assertTrue(realOutput.contains("订单 10002 尚未发货"));
-        assertTrue(realOutput.contains("暂时无法确认库存"));
+        assertFalse(realOutput.contains("暂时无法确认库存"));
         assertFalse(realOutput.contains("库存 24 件"));
         assertFalse(realOutput.contains(TEST_API_KEY));
         assertFalse(realOutput.contains("/v1/chat/completions"));
@@ -697,8 +752,8 @@ class RealLlmChatClientIntegrationTest {
                 assertEquals(0, localServices.getInventoryCallCount());
                 assertEquals(0, localServices.getLogisticsCallCount());
                 assertEquals("DEADLINE_EXCEEDED", result.errors().getFirst().code());
-                assertTrue(result.finalSummary().contains("已发货"));
-                assertTrue(result.finalSummary().contains("暂时无法确认库存"));
+                assertTrue(result.missing().isEmpty());
+                assertEquals("本次查询超时。订单 10001 已发货，运单号 TRK-9001。", result.finalSummary());
                 assertFalse(result.toString().contains("库存 24 件"));
             } finally {
                 release.countDown();

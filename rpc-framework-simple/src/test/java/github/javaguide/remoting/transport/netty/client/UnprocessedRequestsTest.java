@@ -15,10 +15,20 @@ class UnprocessedRequestsTest {
     @Test
     void shouldRejectDuplicateRequestIds() {
         UnprocessedRequests requests = new UnprocessedRequests();
-        requests.put("same-id", new CompletableFuture<>());
+        CompletableFuture<RpcResponse<Object>> original = new CompletableFuture<>();
+        CompletableFuture<RpcResponse<Object>> duplicate = new CompletableFuture<>();
+        requests.put("same-id", original);
+        assertThrows(IllegalStateException.class, () -> requests.put("same-id", duplicate));
+        requests.remove("same-id", duplicate);
+        requests.complete(RpcResponse.success("first", "same-id"));
+        assertTrue(original.isDone());
+        assertEquals("first", original.join().getData());
 
-        assertThrows(IllegalStateException.class,
-                () -> requests.put("same-id", new CompletableFuture<>()));
+        requests.put("same-id", duplicate);
+        requests.remove("same-id", original);
+        requests.complete(RpcResponse.success("second", "same-id"));
+        assertTrue(duplicate.isDone());
+        assertEquals("second", duplicate.join().getData());
     }
 
     @Test

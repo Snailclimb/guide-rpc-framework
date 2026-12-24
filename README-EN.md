@@ -22,7 +22,9 @@
 
 > Has order 10001 shipped? Is the item still in stock?
 
-The assistant calls `query_order` first. For a shipped order, it uses the tracking number and SKU to call `query_logistics` and `query_inventory` in parallel over one Netty connection. It skips logistics for unshipped orders and stops if access to the order is denied.
+The assistant calls `query_order` first. The default mock script also checks tracking when a tracking number is available to demonstrate parallel logistics and stock queries over one Netty connection.
+
+With `--real`, the prompt asks the model to choose tools based on the question. The example above needs only the order and stock. Ask “Where is order 10001 and can I buy another copy?” to request both tracking and stock in one turn. The application blocks tracking for unshipped orders and stops downstream queries if order access is denied.
 
 The [orchestrator](./example-spring-ai/src/main/java/github/javaguide/ai/order/orchestrator/OrderQueryOrchestrator.java) checks the sequence and arguments of calls to three read-only tools. The server independently checks ownership of orders and shipments. The demo uses sample data and sends real RPC requests over the loopback interface.
 
@@ -223,7 +225,7 @@ public interface HelloService {
 - **Connection Timeout**: Configure with `rpc.connect.timeout-millis`, default `5000` ms
 - **Request Timeout**: Configure with `rpc.request.timeout-millis`, default `10000` ms
 - **Transport Protocol**: Default uses Netty for network communication
-- **Load Balancing**: Includes random and consistent-hash implementations; service discovery currently defaults to consistent hashing
+- **Load balancing.** Set `rpc.loadbalance` in the client’s `rpc.properties` to `consistent-hash` (default) or `random`. JVM options such as `-Drpc.loadbalance=random` take precedence. The client loads the strategy on first lookup and rejects invalid values with `INVALID_ARGUMENT` before querying the registry. Restart the client to change strategies.
 
 Tune the server worker pool, queue capacity, and shutdown timeout with [`rpc.server.executor.*`](./rpc-framework-simple/CONCURRENCY_AND_CONTEXT.md). Identity and budget in `RpcContext` stay within the current JVM. Wrap tasks explicitly to carry context across threads.
 

@@ -1,2 +1,3 @@
 loadBalance=github.javaguide.loadbalance.loadbalancer.ConsistentHashLoadBalance
 loadBalanceNew=github.javaguide.loadbalance.loadbalancer.ConsistentHashLoadBalanceNew
+random=github.javaguide.loadbalance.loadbalancer.RandomLoadBalance

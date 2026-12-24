@@ -26,7 +26,9 @@
 
 > 订单 10001 发货了吗？还有库存吗？
 
-助手先调用 `query_order`。订单已发货时，用返回的运单号和商品编号在同一条 Netty 连接上并行调用 `query_logistics` 和 `query_inventory` 查询物流和库存。未发货时跳过物流，查单被拒时停止后续查询。
+助手先调用 `query_order`。默认的 Mock 脚本拿到运单号就会查物流，方便观察物流和库存如何共用一条 Netty 连接并行查询。
+
+加上 `--real` 后，提示词引导模型按问题选工具。上面的问题查订单和库存就够了。如果改问“订单 10001 到哪儿了？同款还有货吗？”，模型可以在同一轮提出物流和库存两项查询。程序会核对参数，未发货时禁止查物流，查单被拒后禁止继续查询。
 
 模型只能选择三个只读工具。[编排器](./example-spring-ai/src/main/java/github/javaguide/ai/order/orchestrator/OrderQueryOrchestrator.java)校验调用顺序和参数，服务端独立检查订单与运单归属。示例使用模拟业务数据，客户端和服务端通过本机回环地址进行真实 RPC 通信。
 
@@ -83,7 +85,7 @@ guide-rpc-framework/
 项目最初使用阻塞式 Socket 和 JDK 序列化。仓库保留了 Socket 示例，方便和 Netty 实现对照。下面记录了已经完成的改进，以及可以继续动手的方向。
 
 - [x] 用 Netty 实现自定义协议、长连接复用、心跳检测和 gzip 压缩
-- [x] 通过 SPI 扩展序列化方式、注册中心和负载均衡策略
+- [x] 通过 SPI 扩展序列化方式、注册中心和负载均衡策略，支持客户端按进程选择路由算法
 - [x] 支持 ZooKeeper 和 Nacos，按服务分组和版本区分多个实现
 - [x] 集成 Spring，通过注解注册和[消费服务](https://github.com/Snailclimb/guide-rpc-framework/pull/10)
 - [x] 通过 [`CompletableFuture` 实现异步 RPC 调用](./docs/使用CompletableFuture优化接受服务提供端返回结果.md)，保留同步代理
@@ -283,7 +285,7 @@ public class NettyClientMain {
 - **连接超时**：通过 `rpc.connect.timeout-millis` 配置，默认 `5000` ms
 - **请求超时**：通过 `rpc.request.timeout-millis` 配置，默认 `10000` ms
 - **传输协议**：支持 Netty（推荐）和 Socket
-- **负载均衡**：提供随机和一致性哈希实现，当前服务发现默认使用一致性哈希
+- **负载均衡**。在消费端的 `rpc.properties` 设置 `rpc.loadbalance=consistent-hash`（默认）或 `random`。JVM 参数 `-Drpc.loadbalance=random` 优先。首次查找服务时加载策略，改动后重启消费端。无效值会在访问注册中心前返回 `INVALID_ARGUMENT`。
 
 服务端业务线程池的线程数、队列容量和关闭超时可通过 [`rpc.server.executor.*`](./rpc-framework-simple/CONCURRENCY_AND_CONTEXT.md) 配置。`RpcContext` 中的身份和预算只在当前 JVM 内有效，跨线程传递需要显式包装任务。
 

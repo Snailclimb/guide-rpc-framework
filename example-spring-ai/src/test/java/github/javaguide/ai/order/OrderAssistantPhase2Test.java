@@ -764,6 +764,11 @@ class OrderAssistantPhase2Test {
         assertEquals(1, budgetResult.missing().size(),
                 "Dispatched parallel branch rejected by BUDGET_EXHAUSTED must still be recorded in missing");
 
+        assertEquals(budgetResult.missing().contains("inventory"),
+                budgetResult.finalSummary().contains("暂时无法确认库存"));
+        assertEquals(budgetResult.missing().contains("logistics"),
+                budgetResult.finalSummary().contains("物流状态未知"));
+
         // Audit log must be redacted
         String auditText = guardrail.getAuditRecords().toString();
         assertFalse(auditText.contains("user-1001"));

@@ -13,7 +13,9 @@ public enum LoadBalanceEnum {
 
     LOADBALANCE("loadBalance"),
 
-    LOADBALANCENEW("loadBalanceNew");
+    LOADBALANCENEW("loadBalanceNew"),
+
+    RANDOM("random");
 
     private final String name;
 }

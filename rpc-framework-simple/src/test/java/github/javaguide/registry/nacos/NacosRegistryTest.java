@@ -10,6 +10,8 @@ import github.javaguide.registry.ServiceDiscovery;
 import github.javaguide.registry.ServiceRegistry;
 import github.javaguide.remoting.dto.RpcRequest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
@@ -31,6 +33,38 @@ class NacosRegistryTest {
         assertInstanceOf(NacosRegistry.class, registry);
         assertSame(registry, ExtensionLoader.getExtensionLoader(ServiceDiscovery.class).getExtension("nacos"));
         registry.close();
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void shouldValidateRoutingOnlyOnDiscoveryAndCacheTheFirstValidStrategy() {
+        String key = "rpc.loadbalance";
+        String previous = System.setProperty(key, "unknown");
+        try {
+            List<String> calls = new ArrayList<>();
+            NacosRegistry registry = stub((proxy, method, args) -> {
+                calls.add(method.getName());
+                return method.getName().equals("selectInstances") ? List.of() : null;
+            });
+            registry.registerService(request.getRpcServiceName(), first);
+            RpcException invalid = assertThrows(RpcException.class, () -> registry.lookupService(request));
+            assertEquals(RpcStatusCode.INVALID_ARGUMENT, invalid.getStatusCode());
+            assertTrue(invalid.getMessage().contains(key));
+            assertEquals(List.of("registerInstance"), calls);
+
+            System.setProperty(key, "random");
+            assertEquals(RpcStatusCode.NOT_FOUND,
+                    assertThrows(RpcException.class, () -> registry.lookupService(request)).getStatusCode());
+            System.setProperty(key, "unknown");
+            assertEquals(RpcStatusCode.NOT_FOUND,
+                    assertThrows(RpcException.class, () -> registry.lookupService(request)).getStatusCode());
+        } finally {
+            if (previous == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, previous);
+            }
+        }
     }
 
     @Test

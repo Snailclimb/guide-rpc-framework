@@ -198,7 +198,7 @@ public final class OrderQueryOrchestrator {
                                                 List<ToolError> errors) {
         // The terminal message ends the loop. Never expose its untrusted text, even via toString().
         return new OrderAggregationResult(Map.copyOf(data), List.copyOf(missing),
-                List.copyOf(errors), OrderSummary.render(data, errors));
+                List.copyOf(errors), OrderSummary.render(data, missing, errors));
     }
 
     /**

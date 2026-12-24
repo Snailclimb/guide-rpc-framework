@@ -41,8 +41,9 @@ public class UnprocessedRequests {
         }
     }
 
-    public void remove(String requestId) {
-        unprocessedResponseFutures.remove(requestId);
+    // A rejected duplicate or a late cleanup must not remove another call's mapping.
+    public void remove(String requestId, CompletableFuture<RpcResponse<Object>> future) {
+        unprocessedResponseFutures.remove(requestId, future);
     }
 
     public void failAll(Throwable cause) {

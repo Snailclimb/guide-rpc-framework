@@ -4,7 +4,9 @@ import github.javaguide.config.RpcClientConfig;
 import github.javaguide.config.RpcServerExecutorConfig;
 import github.javaguide.config.RpcServiceConfig;
 import github.javaguide.enums.RpcStatusCode;
+import github.javaguide.exception.RpcException;
 import github.javaguide.provider.ServiceProvider;
+import github.javaguide.provider.impl.DefaultServiceProvider;
 import github.javaguide.provider.impl.ZkServiceProviderImpl;
 import github.javaguide.remoting.dto.RpcRequest;
 import github.javaguide.remoting.dto.RpcResponse;
@@ -20,11 +22,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -116,6 +120,15 @@ class NettySameConnectionConcurrencyTest {
             CompletableFuture<RpcResponse<Object>> futureA =
                     client.sendRpcRequest(request("req-sync-A", "blockingA", "1"));
             assertTrue(syncAEntered.await(5, TimeUnit.SECONDS), "Sync A should enter service");
+
+            // A duplicate must fail without removing the original request's response mapping.
+            var duplicate = client.sendRpcRequest(request("req-sync-A", "fastB", "duplicate"));
+            ExecutionException rejected = assertThrows(ExecutionException.class,
+                    () -> duplicate.get(2, TimeUnit.SECONDS));
+            RpcException failure = (RpcException) rejected.getCause();
+            assertEquals(RpcStatusCode.UNAVAILABLE, failure.getStatusCode());
+            assertEquals("req-sync-A", failure.getRequestId());
+            assertTrue(failure.getCause() instanceof IllegalStateException);
 
             CompletableFuture<RpcResponse<Object>> futureB =
                     client.sendRpcRequest(request("req-sync-B", "fastB", "sync-2"));
@@ -396,7 +409,47 @@ class NettySameConnectionConcurrencyTest {
         }
     }
 
+    @Test
+    void disconnectShouldFailPendingCallAndNextRequestShouldReconnect() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CompletableFuture<String> pending = new CompletableFuture<>();
+        ExperimentService service = simpleService(payload -> {
+            entered.countDown();
+            return pending;
+        });
+        try (NettyRpcServer server = new NettyRpcServer(
+                new DefaultServiceProvider(), RpcServerExecutorConfig.of(1, 1, 2))) {
+            server.registerService(RpcServiceConfig.builder().service(service).group("").version("").build());
+            InetSocketAddress address = server.startLocal("127.0.0.1", 0);
+            Properties props = new Properties();
+            props.setProperty("rpc.request.timeout-millis", "10000");
+            try (NettyRpcClient client = new NettyRpcClient(RpcClientConfig.from(props), req -> address)) {
+                Channel original = client.getChannel(address);
+                var first = client.sendRpcRequest(request("in-flight", "asyncA", "1"));
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                original.close().sync();
+
+                ExecutionException closed = assertThrows(ExecutionException.class,
+                        () -> first.get(2, TimeUnit.SECONDS));
+                RpcException cause = (RpcException) closed.getCause();
+                assertEquals(RpcStatusCode.UNAVAILABLE, cause.getStatusCode());
+                assertEquals("in-flight", cause.getRequestId());
+
+                var second = client.sendRpcRequest(request("fresh", "fastB", "2")).get(3, TimeUnit.SECONDS);
+                assertEquals("fresh", second.getRequestId());
+                assertEquals("ok:2", second.getData());
+                assertNotEquals(original.id(), client.getChannel(address).id());
+            } finally {
+                pending.complete("late");
+            }
+        }
+    }
+
     private static ExperimentService simpleService() {
+        return simpleService(payload -> CompletableFuture.completedFuture("async:" + payload));
+    }
+
+    private static ExperimentService simpleService(Function<String, CompletionStage<String>> async) {
         return new ExperimentService() {
             @Override
             public String blockingA(String payload) {
@@ -410,7 +463,7 @@ class NettySameConnectionConcurrencyTest {
 
             @Override
             public CompletionStage<String> asyncA(String payload) {
-                return CompletableFuture.completedFuture("async:" + payload);
+                return async.apply(payload);
             }
         };
     }

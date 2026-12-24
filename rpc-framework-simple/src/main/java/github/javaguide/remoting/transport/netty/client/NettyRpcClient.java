@@ -176,7 +176,7 @@ public final class NettyRpcClient implements RpcRequestTransport, AutoCloseable 
         context.resultFuture.whenComplete((response, throwable) -> {
             activeRequests.remove(context.resultFuture);
             timeoutFuture.cancel(false);
-            unprocessedRequests.remove(rpcRequest.getRequestId());
+            unprocessedRequests.remove(rpcRequest.getRequestId(), context.resultFuture);
             Channel channel = context.channelReference.get();
             if (channel != null) {
                 channel.closeFuture().removeListener(context.closeListener);
@@ -229,7 +229,7 @@ public final class NettyRpcClient implements RpcRequestTransport, AutoCloseable 
 
             unprocessedRequests.put(rpcRequest.getRequestId(), context.resultFuture);
             if (context.resultFuture.isDone()) {
-                unprocessedRequests.remove(rpcRequest.getRequestId());
+                unprocessedRequests.remove(rpcRequest.getRequestId(), context.resultFuture);
                 return;
             }
             writeRequest(channel, rpcRequest, context);
