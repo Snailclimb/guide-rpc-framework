@@ -10,7 +10,7 @@
 
 - JDK：`25.0.2`（Temurin，`maven.compiler.release=25`）
 - Maven：`3.9.14`
-- Spring Framework（父 POM 基线）：`7.0.8`
+- Spring Framework（父 POM 基线）：`7.0.9`
 - Spring AI：`org.springframework.ai:spring-ai-model:2.1.0`、`org.springframework.ai:spring-ai-client-chat:2.1.0`
 - MCP Java SDK：`io.modelcontextprotocol.sdk:mcp-core:2.2.1`、`io.modelcontextprotocol.sdk:mcp-json-jackson3:2.2.1`
 
@@ -18,11 +18,11 @@
 
 | 依赖 | 冲突来源 | 本模块收敛版本 |
 | --- | --- | --- |
-| `org.springframework:spring-messaging` | `spring-ai-model:2.1.0` 引入 `7.1.0`，父 POM 管理其余 Spring 模块为 `7.0.8` | `7.0.8` |
+| `org.springframework:spring-messaging` | `spring-ai-model:2.1.0` 引入 `7.1.0`，父 POM 管理其余 Spring 模块为 `7.0.9` | `7.0.9` |
 | `tools.jackson.core:jackson-core` | `victools:jsonschema-generator:5.0.0` 引入 `3.0.3`，`jackson-databind:3.1.8` 引入 `3.1.8` | `3.1.8` |
 | `tools.jackson.core:jackson-databind` | `victools:jsonschema-generator:5.0.0` 引入 `3.0.3`，`spring-ai-model:2.1.0` 引入 `3.1.8` | `3.1.8` |
-| `io.micrometer:micrometer-observation` | `spring-context:7.0.8` 引入 `1.16.6`，`spring-ai-model:2.1.0` / `micrometer-core:1.18.0` 引入 `1.18.0` | `1.18.0` |
-| `org.jspecify:jspecify` | `spring-core:7.0.8` / `context-propagation:1.2.1` 引入 `1.0.0`，`micrometer-core:1.18.0` / `reactor-core:3.9.0` 引入 `1.0.1` | `1.0.1` |
+| `io.micrometer:micrometer-observation` | `spring-context:7.0.9` 引入 `1.16.7`，`spring-ai-model:2.1.0` / `micrometer-core:1.18.0` 引入 `1.18.0` | `1.18.0` |
+| `org.jspecify:jspecify` | `spring-core:7.0.9` / `context-propagation:1.2.1` 引入 `1.0.0`，`micrometer-core:1.18.0` / `reactor-core:3.9.0` 引入 `1.0.1` | `1.0.1` |
 | `com.networknt:json-schema-validator` | `spring-ai-client-chat:2.1.0` 引入 `3.0.1`，`mcp-json-jackson3:2.2.1` 引入 `3.0.8` | `3.0.8` |
 
 ## 2. 示例结构（Mock 离线 + `--real` 真实模型）

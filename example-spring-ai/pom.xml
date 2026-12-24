@@ -24,7 +24,7 @@
          Core modules and existing Socket/Netty/Spring examples do not depend on Spring AI. -->
     <dependencyManagement>
         <dependencies>
-            <!-- Keep all Spring Framework jars aligned on the parent's 7.0.8 line -->
+            <!-- Keep Spring Framework modules aligned with the parent POM -->
             <dependency>
                 <groupId>org.springframework</groupId>
                 <artifactId>spring-messaging</artifactId>
@@ -41,7 +41,7 @@
                 <artifactId>jackson-databind</artifactId>
                 <version>${jackson3.version}</version>
             </dependency>
-            <!-- Converge spring-context 7.0.8 (1.16.6) and spring-ai-model 2.1.0 (1.18.0) -->
+            <!-- Align spring-context and spring-ai-model on the example's Micrometer version -->
             <dependency>
                 <groupId>io.micrometer</groupId>
                 <artifactId>micrometer-observation</artifactId>
